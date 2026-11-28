@@ -313,6 +313,15 @@ def run(args):
             lengths = lengths[idx]
         sample_rows = [sample_rows[i] for i in idx]
 
+    if args.exclude_truncated and lengths is not None:
+        keep = np.where(lengths < int(x.shape[2]))[0]
+        dropped = len(lengths) - len(keep)
+        x, y = x[keep], y[keep]
+        lengths = lengths[keep]
+        sample_rows = [sample_rows[i] for i in keep]
+        print(f"[info] 剔除满窗样本 {dropped} 条（>= {int(x.shape[2])} 帧），"
+              f"只剩可部署口径 {len(keep)} 条")
+
     backend = build_backend(args)
     thresholds = {
         "room": args.thr_room,
@@ -470,7 +479,9 @@ def build_parser():
     p.add_argument("--thr-action", type=float, default=config.THRESHOLDS["action"])
     p.add_argument("--thr-param", type=float, default=config.THRESHOLDS["param"])
     p.add_argument("--fixed-length", action="store_true",
-                   help="回退到定长 330 帧推理（用于和变长结果对拍）")
+                   help="回退到定长窗口推理（用于和变长结果对拍）")
+    p.add_argument("--exclude-truncated", action="store_true",
+                   help="剔除有效帧 >= max_frames 的满窗样本（句尾被截断，标签不可信）")
     p.add_argument("--no-structured", action="store_true",
                    help="关闭结构化解码，回到普通 argmax + 绑定修正")
     return p
