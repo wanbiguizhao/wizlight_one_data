@@ -20,6 +20,10 @@ tts_gen/wav_cosyvoice3/
 *.pnnx
 *.kalib
 
+# 生成的指令语料（text_gen 可重建，本机保留但不入库）
+data/template.csv
+data/template_v2.csv
+
 # ============ 第三方二进制（按 README 自行下载） ============
 tool/
 
@@ -41,5 +45,3 @@ pip-install-*/
 /pipeline/9jmf7ln0
 /pipeline/jdznocer
 /pipeline/yx8bh4xq
-data/template_v2.csv
-data/template.csv
