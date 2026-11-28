@@ -61,7 +61,7 @@ FEATURE = {
     "window": "hamming",
     "log_eps": 1e-10,
     "cmvn_eps": 1e-5,
-    "max_frames": 330,          # 窗口上限 3.3 s；不再要求凑满
+    "max_frames": 390,          # 窗口上限 3.9 s；不再要求凑满
     "pad_mode": "post_silence", # 归一化后的静音值 (log_eps - mean)/(std+eps)
     # 长度语义：bucketed = 每条按 32 帧粒度向上取整到「桶」，训练/推理/端侧共用同一个 T。
     # 这一步是为了消掉 train/serve skew：池化（mean+energy）对 T 敏感，
