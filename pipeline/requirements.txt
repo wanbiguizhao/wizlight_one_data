@@ -1,0 +1,15 @@
+numpy>=1.24
+
+
+
+# 可选：训练与 TorchScript 推理（技能3/4）
+# torch>=2.1
+
+# 可选：ncnn Python 推理（技能4）；ncnn2int8/pnnx 为命令行工具
+ncnn>=1.0
+
+# 可选：pnnx 也可用 pip 安装，或用官方 release 的可执行文件
+pnnx
+
+# 可选：技能7 麦克风实时推理（跨平台采集；不装则用 Windows 自带 waveIn）
+sounddevice>=0.4.6

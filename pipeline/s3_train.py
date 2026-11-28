@@ -1,0 +1,581 @@
+# -*- coding: utf-8 -*-
+"""技能3：端到端多分类模型训练。
+
+模型：共享 DS-CNN 骨干 + 房间/动作/参数三个独立分类头，
+多任务损失 = 三个交叉熵加权求和，按「三头全对」的验证集准确率早停。
+
+没有 torch 的机器上：
+    python pipeline/s3_train.py --check
+只做数据/配置/形状自检并输出 check.json，不会假装训练过。
+
+真实训练：
+    pip install torch --index-url https://download.pytorch.org/whl/cpu
+    python pipeline/s3_train.py --data-dir pipeline/build/s2_dataset --epochs 60
+"""
+
+import argparse
+import math
+import os
+import time
+
+import numpy as np
+
+import common
+import config
+import features
+import models
+import slots
+
+
+# ==========================================================================
+# 数据
+# ==========================================================================
+def load_split(data_dir, split):
+    x_path = os.path.join(data_dir, f"{split}_x.npy")
+    y_path = os.path.join(data_dir, f"{split}_y.npy")
+    if not (os.path.exists(x_path) and os.path.exists(y_path)):
+        raise SystemExit(
+            f"缺少 {split} 数据: {x_path}\n先运行技能2: "
+            f"python pipeline/s2_build_dataset.py"
+        )
+    x = np.load(x_path)
+    y = np.load(y_path)
+    if x.ndim != 4 or x.shape[1:] != config.input_shape():
+        raise SystemExit(f"{split}_x.npy 形状异常: {x.shape}，期望 [N, *{config.input_shape()}]")
+    if y.ndim != 2 or y.shape[0] != x.shape[0] or y.shape[1] != 3:
+        raise SystemExit(f"{split}_y.npy 形状异常: {y.shape}")
+    return x, y
+
+
+def class_weights(y, num_classes):
+    """按类别频率的倒数平方根加权，缓解负样本/长尾问题。"""
+    weights = []
+    for i, n_cls in enumerate(num_classes):
+        counts = np.bincount(y[:, i], minlength=n_cls).astype(np.float64)
+        counts = np.maximum(counts, 1.0)
+        w = 1.0 / np.sqrt(counts)
+        w = w / w.mean()
+        weights.append(w.astype(np.float32))
+    return weights
+
+
+class NpyDataset:
+    """按「有效帧数」裁掉句尾填充再送模型。
+
+    x.npy 仍是定长 [N,1,max_frames,40]（句尾补的是归一化静音值），
+    这里按 {split}_len.npy 裁到真实帧数；同一个 batch 里长短不齐，
+    由 pad_collate 按各样本自己的静音值补齐到 batch 内最长，
+    所以模型看到的是「真声音 + 静音」，而不是「真声音 + 均值能量帧」。
+    """
+
+    def __init__(self, data_dir, split, variable=True, drop_truncated=False):
+        import torch
+
+        self.x = np.load(os.path.join(data_dir, f"{split}_x.npy"), mmap_mode="r")
+        self.y = np.load(os.path.join(data_dir, f"{split}_y.npy"), mmap_mode="r")
+        self.max_frames = int(self.x.shape[2])
+        len_path = os.path.join(data_dir, f"{split}_len.npy")
+        pad_path = os.path.join(data_dir, f"{split}_pad.npy")
+        if os.path.exists(len_path):
+            self.lengths = np.load(len_path)
+        else:
+            self.lengths = np.full(len(self.x), self.max_frames, dtype=np.int32)
+        if os.path.exists(pad_path):
+            self.pads = np.load(pad_path)
+        else:
+            self.pads = np.zeros(len(self.x), dtype=np.float32)
+        self.variable = bool(variable)
+        self._torch = torch
+        if self.variable:
+            # T = bucket(有效帧数)：训练/验证/端侧共用同一套长度，避免池化特征漂移
+            self.lengths = np.array([features.bucket_frames(int(v), config.FEATURE)
+                                     for v in self.lengths], dtype=np.int32)
+        else:
+            self.lengths = np.full(len(self.x), self.max_frames, dtype=np.int32)
+
+        idx = np.arange(len(self.x))
+        if drop_truncated:
+            # 满窗样本的句尾被硬截断，标签和内容已经不一致，训练时剔掉更干净
+            idx = idx[self.lengths[idx] < self.max_frames]
+        self.indices = idx
+
+    def __len__(self):
+        return len(self.indices)
+
+    def bucket_at(self, i):
+        """第 i 条（未剔样前）样本的 T，分桶 batch 用。"""
+        j = int(self.indices[i])
+        return int(self.lengths[j])
+
+    def __getitem__(self, i):
+        j = int(self.indices[i])
+        t = int(self.lengths[j])
+        t = max(1, min(t, self.max_frames))
+        x = np.array(self.x[j, :, :t, :], dtype=np.float32)
+        y = np.array(self.y[j], dtype=np.int64)
+        return (
+            self._torch.from_numpy(x),
+            float(self.pads[j]),
+            self._torch.from_numpy(y),
+        )
+
+
+def pad_collate(batch):
+    """把长短不齐的样本补到 batch 内最长；补的是各样本自己的静音值。
+
+    正常情况下 BucketBatchSampler 已经保证同批同 T，这里只是兜底
+    （比如 batch 里混进了不同桶的样本）。
+    """
+    import torch
+
+    xs = [b[0] for b in batch]
+    ys = [b[2] for b in batch]
+    max_t = max(x.shape[1] for x in xs)
+    out = torch.empty(len(xs), xs[0].shape[0], max_t, xs[0].shape[-1], dtype=torch.float32)
+    for i, (x, pad_value, _) in enumerate(batch):
+        out[i].fill_(float(pad_value))
+        out[i, :, :x.shape[1], :] = x
+    return out, torch.stack(ys)
+
+
+class BucketBatchSampler:
+    """把 T 相同的样本凑成一个 batch。
+
+    这样训练时的 batch 里没有「为了对齐最长样本多出来的静音」，
+    模型看到的 T 就是端侧会喂的 T（bucket(有效帧数)）。
+    顺带省算力：不会为了 1 条 3.9 s 的样本让同批 63 条都按 3.9 s 算。
+    """
+
+    def __init__(self, dataset, batch_size, shuffle=True, drop_last=False, seed=0):
+        self.dataset = dataset
+        self.batch_size = max(1, int(batch_size))
+        self.shuffle = bool(shuffle)
+        self.drop_last = bool(drop_last)
+        self.seed = int(seed)
+        self._epoch = 0
+
+    def _groups(self):
+        groups = {}
+        for i in range(len(self.dataset)):
+            groups.setdefault(self.dataset.bucket_at(i), []).append(i)
+        return groups
+
+    @staticmethod
+    def _n_batches(n, batch_size, drop_last):
+        """drop_last 只在「这个桶本身够凑满一个 batch」时生效。
+
+        否则小桶（比如只有 14 条的 160 帧桶）会被整桶丢掉，
+        smoke 数据上甚至一个 batch 都不剩。
+        """
+        if drop_last and n >= batch_size:
+            return n // batch_size
+        return int(math.ceil(n / float(batch_size)))
+
+    def __len__(self):
+        return sum(self._n_batches(len(idx), self.batch_size, self.drop_last)
+                   for idx in self._groups().values())
+
+    def __iter__(self):
+        rng = np.random.default_rng(self.seed + self._epoch)
+        self._epoch += 1
+        groups = self._groups()
+        keys = sorted(groups)
+        if self.shuffle:
+            rng.shuffle(keys)
+        for key in keys:
+            idx = np.asarray(groups[key])
+            if self.shuffle:
+                idx = idx[rng.permutation(len(idx))]
+            keep_partial = not (self.drop_last and len(idx) >= self.batch_size)
+            for s in range(0, len(idx), self.batch_size):
+                chunk = idx[s:s + self.batch_size]
+                if len(chunk) < self.batch_size and not keep_partial:
+                    continue
+                yield [int(v) for v in chunk]
+
+
+# ==========================================================================
+# 自检（无 torch 也能跑）
+# ==========================================================================
+def check(args):
+    data_dir = os.path.abspath(args.data_dir)
+    out_dir = common.ensure_dir(os.path.abspath(args.out))
+    report = {
+        "data_dir": data_dir,
+        "torch_available": models.TORCH_AVAILABLE,
+        "input_shape": list(config.input_shape()),
+        "class_counts": list(slots.NUM_CLASSES),
+        "estimated_parameters": models.estimate_parameters(),
+        "checks": [],
+        "ok": True,
+    }
+
+    def record(name, ok, detail=""):
+        report["checks"].append({"name": name, "ok": bool(ok), "detail": detail})
+        if not ok:
+            report["ok"] = False
+
+    meta_path = os.path.join(data_dir, "meta.json")
+    record("meta.json 存在", os.path.exists(meta_path), meta_path)
+
+    expected = list(config.input_shape())
+    for split in ("train", "val", "test"):
+        try:
+            x, y = load_split(data_dir, split)
+            record(f"{split} 特征形状", list(x.shape[1:]) == expected, str(x.shape))
+            record(f"{split} 标签范围", y.min() >= 0 and all(
+                y[:, i].max() < slots.NUM_CLASSES[i] for i in range(3)
+            ), f"min={y.min(0)} max={y.max(0)}")
+            record(f"{split} 非空", len(x) > 0, str(len(x)))
+            record(f"{split} 数值有限", bool(np.isfinite(x[: min(64, len(x))]).all()), "")
+        except Exception as exc:
+            record(f"{split} 可读", False, str(exc))
+
+    calib_path = os.path.join(data_dir, "calib_x.npy")
+    if os.path.exists(calib_path):
+        calib = np.load(calib_path, mmap_mode="r")
+        record("校准集形状", list(calib.shape[1:]) == expected, str(calib.shape))
+        record("校准集数量合理（<=500，正式建议 200~500）", 0 < len(calib) <= 500,
+               f"{len(calib)} 条")
+    else:
+        record("校准集存在", False, calib_path)
+
+    if models.TORCH_AVAILABLE:
+        import torch
+
+        model = models.build_model().eval()
+        dummy = torch.zeros(1, *config.input_shape())
+        with torch.no_grad():
+            out = model(dummy)
+        record("三头输出形状", [tuple(o.shape) for o in out] ==
+               [(1, c) for c in slots.NUM_CLASSES], str([tuple(o.shape) for o in out]))
+        params = models.count_parameters(model)
+        report["parameters"] = params
+        record("参数量与估算一致（±5%）",
+               abs(params - report["estimated_parameters"]) <= report["estimated_parameters"] * 0.05,
+               f"实际 {params} / 估算 {report['estimated_parameters']}")
+        report["torch_version"] = torch.__version__
+
+    common.write_json(os.path.join(out_dir, "check.json"), report)
+
+    common.banner("技能3 训练前置自检")
+    for c in report["checks"]:
+        print(f"  [{'OK' if c['ok'] else 'FAIL'}] {c['name']}: {c['detail']}")
+    if not models.TORCH_AVAILABLE:
+        print("  [SKIP] 未安装 torch：不构建模型、不训练；安装后重跑即可。")
+    print(f"  自检结果: {'通过' if report['ok'] else '存在失败项'} -> "
+          f"{os.path.join(out_dir, 'check.json')}")
+    return 0 if report["ok"] else 1
+
+
+# ==========================================================================
+# 评估
+# ==========================================================================
+def evaluate(model, loader, device, criterions=None):
+    import torch
+
+    model.eval()
+    total = 0
+    correct = np.zeros(3, dtype=np.int64)
+    joint_all = 0
+    joint_valid = 0
+    valid_count = 0
+    loss_sum = 0.0
+
+    with torch.no_grad():
+        for x, y in loader:
+            x, y = x.to(device), y.to(device)
+            outputs = model(x)
+            if criterions is not None:
+                loss = sum(
+                    config.MODEL["loss_weights"][i] * criterions[i](outputs[i], y[:, i])
+                    for i in range(3)
+                )
+                loss_sum += float(loss.item()) * x.size(0)
+
+            preds = [o.argmax(dim=1) for o in outputs]
+            correct += np.array([(preds[i] == y[:, i]).sum().item() for i in range(3)])
+            all_ok = torch.ones(x.size(0), dtype=torch.bool, device=device)
+            for i in range(3):
+                all_ok &= preds[i] == y[:, i]
+            joint_all += int(all_ok.sum().item())
+
+            valid = (
+                (y[:, 0] < slots.INVALID_ROOM)
+                & (y[:, 1] < slots.INVALID_ACTION)
+                & (y[:, 2] < slots.INVALID_PARAM)
+            )
+            joint_valid += int((all_ok & valid).sum().item())
+            valid_count += int(valid.sum().item())
+            total += x.size(0)
+
+    return {
+        "loss": loss_sum / max(1, total),
+        "room_acc": correct[0] / max(1, total),
+        "action_acc": correct[1] / max(1, total),
+        "param_acc": correct[2] / max(1, total),
+        "joint_acc": joint_all / max(1, total),
+        "joint_valid_acc": joint_valid / max(1, valid_count) if valid_count else 0.0,
+        "num_samples": total,
+        "num_valid": valid_count,
+    }
+
+
+# ==========================================================================
+# 训练
+# ==========================================================================
+def train(args):
+    if not models.TORCH_AVAILABLE:
+        print("未安装 torch，无法训练。")
+        print("  CPU: pip install torch --index-url https://download.pytorch.org/whl/cpu")
+        print("  先跑自检: python pipeline/s3_train.py --check")
+        return 2
+
+    import torch
+    import torch.nn as nn
+    from torch.utils.data import DataLoader
+
+    if args.epochs < 1:
+        print("--epochs 必须 >= 1")
+        return 2
+
+    data_dir = os.path.abspath(args.data_dir)
+    out_dir = common.ensure_dir(os.path.abspath(args.out))
+    torch.manual_seed(args.seed)
+    np.random.seed(args.seed)
+
+    device = torch.device(
+        "cuda" if (args.device == "auto" and torch.cuda.is_available())
+        else ("cpu" if args.device == "auto" else args.device)
+    )
+    print(f"[技能3] device={device}")
+
+    train_ds = NpyDataset(data_dir, "train", variable=not args.fixed_length,
+                          drop_truncated=args.drop_truncated)
+    val_ds = NpyDataset(data_dir, "val", variable=not args.fixed_length)
+    test_ds = NpyDataset(data_dir, "test", variable=not args.fixed_length)
+    if args.drop_truncated:
+        print(f"  剔除满窗样本：训练 {len(train_ds)} 条"
+              f"（原 {len(np.load(os.path.join(data_dir, 'train_y.npy'), mmap_mode='r'))}）")
+
+    # 按 T 分桶凑 batch：同批同长，训练看到的输入和端侧完全一致
+    buckets = np.bincount([train_ds.bucket_at(i) for i in range(len(train_ds))])
+    top = np.argsort(-buckets)[:6]
+    print("  训练集长度桶：" + "，".join(
+        f"{int(t)}帧×{int(buckets[t])}" for t in top if buckets[t] > 0))
+    train_loader = DataLoader(
+        train_ds,
+        batch_sampler=BucketBatchSampler(
+            train_ds, args.batch, shuffle=True,
+            drop_last=len(train_ds) > args.batch, seed=args.seed),
+        num_workers=args.num_workers, collate_fn=pad_collate,
+    )
+    val_loader = DataLoader(
+        val_ds, batch_sampler=BucketBatchSampler(val_ds, args.batch, shuffle=False),
+        num_workers=args.num_workers, collate_fn=pad_collate,
+    )
+    test_loader = DataLoader(
+        test_ds, batch_sampler=BucketBatchSampler(test_ds, args.batch, shuffle=False),
+        num_workers=args.num_workers, collate_fn=pad_collate,
+    )
+
+    model = models.build_model().to(device)
+    n_params = models.count_parameters(model)
+    print(f"[技能3] 参数量 {n_params}（int8 约 {n_params / 1024:.1f} KB）")
+
+    losses = class_weights(np.load(os.path.join(data_dir, "train_y.npy")), slots.NUM_CLASSES)
+    criterions = [
+        nn.CrossEntropyLoss(
+            weight=torch.tensor(losses[i], dtype=torch.float32, device=device),
+            label_smoothing=config.MODEL["label_smoothing"],
+        )
+        for i in range(3)
+    ]
+    optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
+    scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(
+        optimizer, mode="max", factor=0.5, patience=3, min_lr=1e-5,
+    )
+
+    best_acc = -1.0
+    best_epoch = -1
+    bad_epochs = 0
+    log_rows = []
+    t0 = time.time()
+
+    for epoch in range(1, args.epochs + 1):
+        model.train()
+        loss_sum = 0.0
+        seen = 0
+        for x, y in train_loader:
+            x, y = x.to(device), y.to(device)
+            optimizer.zero_grad(set_to_none=True)
+            outputs = model(x)
+            loss = sum(
+                config.MODEL["loss_weights"][i] * criterions[i](outputs[i], y[:, i])
+                for i in range(3)
+            )
+            loss.backward()
+            nn.utils.clip_grad_norm_(model.parameters(), 5.0)
+            optimizer.step()
+            loss_sum += float(loss.item()) * x.size(0)
+            seen += x.size(0)
+
+        train_loss = loss_sum / max(1, seen)
+        val = evaluate(model, val_loader, device, criterions=criterions)
+        scheduler.step(val["joint_valid_acc"])
+        lr = optimizer.param_groups[0]["lr"]
+        log_rows.append({
+            "epoch": epoch,
+            "train_loss": round(train_loss, 5),
+            "val_loss": round(val["loss"], 5),
+            "val_room_acc": round(val["room_acc"], 4),
+            "val_action_acc": round(val["action_acc"], 4),
+            "val_param_acc": round(val["param_acc"], 4),
+            "val_joint_acc": round(val["joint_acc"], 4),
+            "val_joint_valid_acc": round(val["joint_valid_acc"], 4),
+            "lr": lr,
+        })
+        print(
+            f"  epoch {epoch:03d} loss={train_loss:.4f} "
+            f"val_joint={val['joint_acc']:.4f} val_valid={val['joint_valid_acc']:.4f} "
+            f"room={val['room_acc']:.3f} act={val['action_acc']:.3f} "
+            f"par={val['param_acc']:.3f} lr={lr:.2e}"
+        )
+
+        if val["joint_valid_acc"] > best_acc + 1e-6:
+            best_acc = val["joint_valid_acc"]
+            best_epoch = epoch
+            bad_epochs = 0
+            torch.save(model.state_dict(), os.path.join(out_dir, "best_model.pth"))
+        else:
+            bad_epochs += 1
+            if bad_epochs >= args.early_stop:
+                print(f"  验证集连续 {bad_epochs} 轮未提升，提前停止")
+                break
+
+    common.write_csv(os.path.join(out_dir, "train_log.csv"), log_rows)
+
+    # 用最佳权重评估测试集并导出 TorchScript
+    model.load_state_dict(torch.load(os.path.join(out_dir, "best_model.pth"),
+                                     map_location=device))
+    test_metrics = evaluate(model, test_loader, device)
+    val_metrics = evaluate(model, val_loader, device)
+
+    model.eval()
+    # 统一在 CPU 上 trace，避免 CUDA 训练出的 .pt 在无 GPU 的机器/转换工具上加载失败。
+    # 这里仍用 max_frames=330 的定长 dummy：pnnx 需要一个具体 shape 才能转；
+    # 转出来的 ncnn 图里没有固定尺寸算子（无 AdaptivePool 之外的 shape 绑定），
+    # ncnn 运行时会按输入的 h 重新推导，所以 ESP32 侧可以喂任意帧数。
+    # 这条假设由 s4 的「变长推理」对比验证（torch 与 ncnn 在同一条短句上概率应一致）。
+    export_model = models.MultiCmdExport(model).to("cpu").eval()
+    dummy = torch.zeros(1, *config.input_shape())
+    with torch.no_grad():
+        traced = torch.jit.trace(export_model, dummy)
+    traced.save(os.path.join(out_dir, "model.pt"))
+
+    meta = {
+        "created_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "input_shape": list(config.input_shape()),
+        "feature": config.FEATURE,
+        "num_classes": list(slots.NUM_CLASSES),
+        "labels": slots.labels_for_json(),
+        "thresholds": config.THRESHOLDS,
+        "num_parameters": n_params,
+        "arch": config.MODEL.get("arch"),
+        "model": {k: (list(v) if isinstance(v, tuple) else v) for k, v in config.MODEL.items()},
+        "decode": dict(config.DECODE),
+        "dynamic_frames": not args.fixed_length,
+        "length_mode": ("bucketed" if int(config.FEATURE.get("length_bucket", 1) or 1) > 1
+                        else "variable") if not args.fixed_length else "fixed",
+        "length_bucket": int(config.FEATURE.get("length_bucket", 1) or 1),
+        "dropped_truncated": bool(args.drop_truncated),
+        "torch_version": torch.__version__,
+        "best_epoch": best_epoch,
+        "best_val_joint_valid_acc": round(best_acc, 4),
+        "val_metrics": val_metrics,
+        "test_metrics": test_metrics,
+        "training": {
+            "epochs": args.epochs,
+            "batch_size": args.batch,
+            "lr": args.lr,
+            "weight_decay": args.weight_decay,
+            "seed": args.seed,
+            "device": str(device),
+            "loss_weights": config.MODEL["loss_weights"],
+        },
+        "elapsed_sec": round(time.time() - t0, 2),
+    }
+    common.write_json(os.path.join(out_dir, "model_meta.json"), meta)
+
+    lines = [
+        "# 技能3 训练报告",
+        "",
+        f"- 最佳 epoch：{best_epoch}",
+        f"- 参数量：{n_params}（int8 权重约 {n_params / 1024:.1f} KB）",
+        f"- 架构：{config.MODEL['arch']} | stem stride {config.MODEL['stem_stride']} | "
+        f"channels {config.MODEL['channels']} | pool {config.MODEL['pool']} | "
+        f"{'变长输入' if not args.fixed_length else '定长 330 帧'}",
+        f"- 验证集三头全对：{val_metrics['joint_acc']:.2%}",
+        f"- 验证集（仅有效指令）三头全对：{val_metrics['joint_valid_acc']:.2%}",
+        f"- 测试集三头全对：{test_metrics['joint_acc']:.2%}",
+        f"- 测试集（仅有效指令）三头全对：{test_metrics['joint_valid_acc']:.2%}",
+        "",
+        "| 分类头 | 验证集准确率 | 测试集准确率 |",
+        "| --- | --- | --- |",
+        f"| 房间 | {val_metrics['room_acc']:.2%} | {test_metrics['room_acc']:.2%} |",
+        f"| 动作 | {val_metrics['action_acc']:.2%} | {test_metrics['action_acc']:.2%} |",
+        f"| 参数 | {val_metrics['param_acc']:.2%} | {test_metrics['param_acc']:.2%} |",
+        "",
+        f"TorchScript：`model.pt`；权重：`best_model.pth`",
+    ]
+    with open(os.path.join(out_dir, "report.md"), "w", encoding="utf-8") as f:
+        f.write("\n".join(lines))
+
+    common.banner("技能3 训练完成")
+    print(f"  最佳 epoch : {best_epoch}，验证集有效指令全对 {best_acc:.2%}")
+    print(f"  测试集全对 : {test_metrics['joint_acc']:.2%} "
+          f"（有效指令 {test_metrics['joint_valid_acc']:.2%}）")
+    print(f"  权重       : {os.path.join(out_dir, 'best_model.pth')}")
+    print(f"  TorchScript: {os.path.join(out_dir, 'model.pt')}")
+    print(f"  训练日志   : {os.path.join(out_dir, 'train_log.csv')}")
+
+    if args.target_valid_acc > 0 and best_acc < args.target_valid_acc:
+        print(f"  [警告] 验证集准确率低于目标 {args.target_valid_acc:.0%}")
+        return 1
+    return 0
+
+
+# ==========================================================================
+# CLI
+# ==========================================================================
+def build_parser():
+    p = argparse.ArgumentParser(description="技能3：多任务语音分类模型训练")
+    p.add_argument("--data-dir", default=config.S2_OUT)
+    p.add_argument("--out", default=config.S3_OUT)
+    p.add_argument("--epochs", type=int, default=config.TRAIN["epochs"])
+    p.add_argument("--batch", type=int, default=config.TRAIN["batch_size"])
+    p.add_argument("--lr", type=float, default=config.TRAIN["lr"])
+    p.add_argument("--weight-decay", type=float, default=config.TRAIN["weight_decay"])
+    p.add_argument("--early-stop", type=int, default=config.TRAIN["early_stop_patience"])
+    p.add_argument("--num-workers", type=int, default=config.TRAIN["num_workers"])
+    p.add_argument("--device", default="auto")
+    p.add_argument("--seed", type=int, default=config.TRAIN["seed"])
+    p.add_argument("--check", action="store_true", help="只做前置自检，不训练")
+    p.add_argument("--fixed-length", action="store_true",
+                   help="回到老行为：每条都补齐到 330 帧再训练（默认按有效帧裁剪）")
+    p.add_argument("--drop-truncated", action="store_true",
+                   help="训练集剔除有效帧 >= max_frames 的满窗样本（句尾被硬截断的那批）")
+    p.add_argument("--target-valid-acc", type=float, default=0.0,
+                   help="验证集有效指令全对率低于该值时返回码 1")
+    return p
+
+
+def main(argv=None):
+    common.setup_console()
+    args = build_parser().parse_args(argv)
+    return check(args) if args.check else train(args)
+
+
+if __name__ == "__main__":
+    import sys
+    sys.exit(main())

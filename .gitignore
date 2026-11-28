@@ -1,0 +1,45 @@
+# ============ 环境与中间产物 ============
+.venv/*
+__pycache__/
+*.pyc
+*.pyo
+.ipynb_checkpoints/
+*.egg-info/
+
+# ============ 数据与模型产物（可重建，体积大） ============
+# 训练数据 npy、TTS wav、权重、量化 bin、ncnn/pnnx 导出物
+pipeline/build/
+tts_gen/wav_cosyvoice3/
+*.npy
+*.wav
+*.pt
+*.pth
+*.bin
+*.onnx
+*.param
+*.pnnx
+*.kalib
+
+# ============ 第三方二进制（按 README 自行下载） ============
+tool/
+
+# ============ 编辑器 / 本机凭据 ============
+# .vscode/sftp.json 含服务器明文密码，进仓库即泄漏
+.vscode/
+.idea/
+*.suo
+
+# ============ 空目录与临时垃圾 ============
+.screenshots/
+torchinductor_dream/
+pip-build-tracker-*/
+pip-ephem-wheel-cache-*/
+pip-install-*/
+
+# ============ 本机零字节残留（shell/heredoc 误留，可删） ============
+/3q61r1ww
+/pipeline/9jmf7ln0
+/pipeline/jdznocer
+/pipeline/yx8bh4xq
+data/template_v2.csv
+data/template.csv
