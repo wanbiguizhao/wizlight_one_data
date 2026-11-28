@@ -120,22 +120,41 @@ class NpyDataset:
         )
 
 
-def pad_collate(batch):
-    """把长短不齐的样本补到 batch 内最长；补的是各样本自己的静音值。
+def pad_collate(batch, jitter=False, max_frames=None, bucket=None):
+    """把样本补到 batch 内最长（或随机加长）；补的是各样本自己的静音值。
 
-    正常情况下 BucketBatchSampler 已经保证同批同 T，这里只是兜底
-    （比如 batch 里混进了不同桶的样本）。
+    正常情况下 BucketBatchSampler 已经保证同批同 T，这里只是兜底。
+    jitter=True 时额外把整个 batch 随机加长 k 个桶（k=0..可达上界），
+    让模型见过「句尾多几档静音」的样子——推理仍按自己的桶跑，
+    这样既不吃定长那份算力，又不会一遇到补帧就崩。
     """
     import torch
 
     xs = [b[0] for b in batch]
     ys = [b[2] for b in batch]
     max_t = max(x.shape[1] for x in xs)
-    out = torch.empty(len(xs), xs[0].shape[0], max_t, xs[0].shape[-1], dtype=torch.float32)
+    target = max_t
+    if jitter and bucket and max_frames:
+        steps = (int(max_frames) - int(max_t)) // int(bucket)
+        if steps > 0:
+            target = int(max_t) + int(bucket) * int(np.random.randint(0, steps + 1))
+    out = torch.empty(len(xs), xs[0].shape[0], target, xs[0].shape[-1], dtype=torch.float32)
     for i, (x, pad_value, _) in enumerate(batch):
         out[i].fill_(float(pad_value))
         out[i, :, :x.shape[1], :] = x
     return out, torch.stack(ys)
+
+
+def make_collate(jitter=False):
+    """给 DataLoader 用的 collate：训练开抖动，验证/测试不开。"""
+    import functools
+
+    return functools.partial(
+        pad_collate,
+        jitter=bool(jitter),
+        max_frames=int(config.FEATURE["max_frames"]),
+        bucket=int(config.FEATURE.get("length_bucket", 1) or 1),
+    )
 
 
 class BucketBatchSampler:
@@ -352,11 +371,17 @@ def train(args):
 
     train_ds = NpyDataset(data_dir, "train", variable=not args.fixed_length,
                           drop_truncated=args.drop_truncated)
-    val_ds = NpyDataset(data_dir, "val", variable=not args.fixed_length)
-    test_ds = NpyDataset(data_dir, "test", variable=not args.fixed_length)
+    val_ds = NpyDataset(data_dir, "val", variable=not args.fixed_length,
+                        drop_truncated=args.eval_drop_truncated)
+    test_ds = NpyDataset(data_dir, "test", variable=not args.fixed_length,
+                         drop_truncated=args.eval_drop_truncated)
     if args.drop_truncated:
         print(f"  剔除满窗样本：训练 {len(train_ds)} 条"
               f"（原 {len(np.load(os.path.join(data_dir, 'train_y.npy'), mmap_mode='r'))}）")
+    if args.eval_drop_truncated:
+        print(f"  剔除满窗样本：验证 {len(val_ds)} 条 / 测试 {len(test_ds)} 条（可部署口径）")
+    if args.t_jitter:
+        print(f"  T 抖动：训练时随机把 batch 加长 0~{(int(config.FEATURE['max_frames']) - 1)//int(config.FEATURE['length_bucket'])} 个桶")
 
     # 按 T 分桶凑 batch：同批同长，训练看到的输入和端侧完全一致
     buckets = np.bincount([train_ds.bucket_at(i) for i in range(len(train_ds))])
@@ -368,15 +393,15 @@ def train(args):
         batch_sampler=BucketBatchSampler(
             train_ds, args.batch, shuffle=True,
             drop_last=len(train_ds) > args.batch, seed=args.seed),
-        num_workers=args.num_workers, collate_fn=pad_collate,
+        num_workers=args.num_workers, collate_fn=make_collate(jitter=args.t_jitter),
     )
     val_loader = DataLoader(
         val_ds, batch_sampler=BucketBatchSampler(val_ds, args.batch, shuffle=False),
-        num_workers=args.num_workers, collate_fn=pad_collate,
+        num_workers=args.num_workers, collate_fn=make_collate(False),
     )
     test_loader = DataLoader(
         test_ds, batch_sampler=BucketBatchSampler(test_ds, args.batch, shuffle=False),
-        num_workers=args.num_workers, collate_fn=pad_collate,
+        num_workers=args.num_workers, collate_fn=make_collate(False),
     )
 
     model = models.build_model().to(device)
@@ -565,6 +590,11 @@ def build_parser():
                    help="回到老行为：每条都补齐到 330 帧再训练（默认按有效帧裁剪）")
     p.add_argument("--drop-truncated", action="store_true",
                    help="训练集剔除有效帧 >= max_frames 的满窗样本（句尾被硬截断的那批）")
+    p.add_argument("--eval-drop-truncated", action="store_true",
+                   help="验证/测试也剔除满窗样本（报「可部署口径」，报告里两组数并列）")
+    p.add_argument("--t-jitter", action="store_true",
+                   help="训练时把 batch 随机加长 0~k 个桶（让模型见过句尾多一段静音，"
+                        "推理仍按自己的桶跑）")
     p.add_argument("--target-valid-acc", type=float, default=0.0,
                    help="验证集有效指令全对率低于该值时返回码 1")
     return p
