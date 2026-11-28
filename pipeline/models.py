@@ -4,7 +4,7 @@
 * 只使用 Conv2d / BatchNorm2d / ReLU / Linear / AdaptiveAvgPool2d / Concat，
   这些算子 pnnx + ncnn 都有成熟实现（含 int8），避免自定义算子导致转换失败；
 * 对输入时间长度 T 没有任何硬要求：stem stride=(2,2) 提前下采样，
-  池化用全局自适应池化，T 取 100 还是 330 都能跑，ncnn 侧直接按有效帧构造 Mat；
+  池化用全局自适应池化，T 取 100 还是 390 都能跑，ncnn 侧直接按有效帧构造 Mat；
 * 无 torch 环境也能 import 本模块（用于 --check 与资源估算）；
 * NumpySurrogate 是「链路自检用」的替代模型，不是训练产物，
   精度没有任何参考价值，仅用于在无 torch/ncnn 的机器上跑通技能4/5。

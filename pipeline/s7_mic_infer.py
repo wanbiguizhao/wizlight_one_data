@@ -4,7 +4,7 @@
 与技能6（``s6_infer.py``）的关系
 --------------------------------
 技能6 是「wav 文件 -> 结果」的离线批处理；本脚本只把输入换成实时麦克风，
-其余完全复用同一套产物：40 维 Fbank + 整句 CMVN -> 定长 330 帧 -> 三头模型
+其余完全复用同一套产物：40 维 Fbank + 整句 CMVN -> 补到 32 帧桶 -> 三头模型
 -> room / action / param 解码 -> 统一结果结构（与技能6 逐字段一致）。
 
 为什么必须先切句再推理
@@ -19,7 +19,7 @@
 两种模式
 --------
 * ``--mode vad``（默认）：检测一句话的起止，说完立刻出结果，一条指令一个结果。
-* ``--mode window``：滚动 3.3 s 窗口，每 0.6 s 推理一次，边说边出结果；
+* ``--mode window``：滚动 3.9 s 窗口，每 0.6 s 推理一次，边说边出结果；
   句首句尾不完整时结果会抖，适合调参和观察，不适合当业务输出。
 
 采集后端
@@ -1116,7 +1116,8 @@ def build_parser():
     p.add_argument("--pre-roll-ms", type=float, default=200.0,
                    help="起句前预录长度，防止吞字头")
     p.add_argument("--max-utterance-ms", type=float, default=0.0,
-                   help="单段最长；0=按模型 330 帧（3.30 s）")
+                   help=f"单段最长；0=按模型 {config.FEATURE['max_frames']} 帧"
+                        f"（{config.FEATURE['max_frames'] / 100:.2f} s）")
     p.add_argument("--calibrate-ms", type=float, default=500.0,
                    help="启动时噪声底校准时长")
     p.add_argument("--no-dc", action="store_true",

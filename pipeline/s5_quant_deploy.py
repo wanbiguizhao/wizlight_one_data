@@ -204,8 +204,8 @@ def run(args):
                      and os.path.exists(npy_list))
 
         if args.ncnn2table and ncnn2table and can_table:
-            c, t, f = config.input_shape()  # (C, T, F) = (1, 330, 40)
-            shape_whc = f"[{f},{t},{c}]"    # [40, 330, 1]
+            c, t, f = config.input_shape()  # (C, T, F) = (1, max_frames, 40)
+            shape_whc = f"[{f},{t},{c}]"    # [40, max_frames, 1]
             result = run_cmd([
                 ncnn2table, "model.ncnn.param", "model.ncnn.bin",
                 "npy_list.txt", "model.table",
@@ -370,7 +370,7 @@ def run(args):
         "- `model_info.h`：类别数/输入形状/阈值/blob 名/体积/栈建议",
         "- `CMakeLists.txt`：IDF 组件，`REQUIRES ncnn`",
         "",
-        "> pnnx 转换仍按 330 帧的定长 shape 导出（转换工具需要具体尺寸）；",
+        f"> pnnx 转换仍按 {config.FEATURE['max_frames']} 帧的定长 shape 导出（转换工具需要具体尺寸）；",
         "> 图里没有绑定尺寸的算子，ncnn 运行时会按输入 h 重算，所以 ESP32 可喂任意帧数。",
         "> 这条假设必须用技能4 `--backend ncnn` 的变长推理跑一遍确认（与 torch 概率差应 < 0.02）。",
         "",
@@ -415,8 +415,8 @@ def run(args):
     print(f"  int8 权重大小: {common.human_bytes(sizes['int8_weights_bytes'])}")
     print(f"  峰值激活    : {common.human_bytes(sizes['peak_activation_f32_bytes'])}"
           f"（{sizes['peak_activation_layer']}）")
-    print(f"  MAC/满窗    : {sizes['macs'] / 1e6:.2f} M（330 帧，"
-          f"典型 230 帧 {sizes['macs_at_typical'] / 1e6:.2f} M）")
+    print(f"  MAC/满窗    : {sizes['macs'] / 1e6:.2f} M（{config.FEATURE['max_frames']} 帧，"
+          f"典型 237 帧 {sizes['macs_at_typical'] / 1e6:.2f} M）")
     print(f"  PSRAM arena : {common.human_bytes(sizes['psram_arena_estimate_bytes'])}")
     print(f"  ESP32 组件  : {esp32_dir}")
     print(f"  命令脚本    : {os.path.join(out_dir, 'quant_commands.ps1')}")

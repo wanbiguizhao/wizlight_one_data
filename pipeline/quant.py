@@ -107,7 +107,7 @@ def estimate_sizes(param_count, cfg=None, esp=None):
         "peak_activation_f32_bytes": int(peak_f32),
         "peak_activation_i8_bytes": int(peak_i8),
         "psram_arena_estimate_bytes": int(arena),
-        "macs": estimate_macs(cfg),                     # 满窗 330 帧的峰值
+        "macs": estimate_macs(cfg),                     # 满窗（max_frames）的峰值
         "macs_at_typical": estimate_macs(cfg, 230),     # 测试集有效帧 P50=230
         "macs_at_short": estimate_macs(cfg, 150),       # 1.5 s 短句
         "macs_per_frame": int(estimate_macs(cfg) / max(int(config.FEATURE["max_frames"]), 1)),

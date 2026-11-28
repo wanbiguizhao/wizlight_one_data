@@ -517,7 +517,7 @@ def train(args):
 
     model.eval()
     # 统一在 CPU 上 trace，避免 CUDA 训练出的 .pt 在无 GPU 的机器/转换工具上加载失败。
-    # 这里仍用 max_frames=330 的定长 dummy：pnnx 需要一个具体 shape 才能转；
+    # 这里仍用 max_frames（390）的定长 dummy：pnnx 需要一个具体 shape 才能转；
     # 转出来的 ncnn 图里没有固定尺寸算子（无 AdaptivePool 之外的 shape 绑定），
     # ncnn 运行时会按输入的 h 重新推导，所以 ESP32 侧可以喂任意帧数。
     # 这条假设由 s4 的「变长推理」对比验证（torch 与 ncnn 在同一条短句上概率应一致）。
@@ -561,14 +561,16 @@ def train(args):
     }
     common.write_json(os.path.join(out_dir, "model_meta.json"), meta)
 
+    len_desc = (
+        f"定长 {config.FEATURE['max_frames']} 帧" if args.fixed_length else "变长输入（按桶对齐）"
+    )
     lines = [
         "# 技能3 训练报告",
         "",
         f"- 最佳 epoch：{best_epoch}",
         f"- 参数量：{n_params}（int8 权重约 {n_params / 1024:.1f} KB）",
         f"- 架构：{config.MODEL['arch']} | stem stride {config.MODEL['stem_stride']} | "
-        f"channels {config.MODEL['channels']} | pool {config.MODEL['pool']} | "
-        f"{'变长输入' if not args.fixed_length else '定长 330 帧'}",
+        f"channels {config.MODEL['channels']} | pool {config.MODEL['pool']} | {len_desc}",
         f"- 验证集三头全对：{val_metrics['joint_acc']:.2%}",
         f"- 验证集（仅有效指令）三头全对：{val_metrics['joint_valid_acc']:.2%}",
         f"- 测试集三头全对：{test_metrics['joint_acc']:.2%}",
@@ -616,7 +618,7 @@ def build_parser():
     p.add_argument("--seed", type=int, default=config.TRAIN["seed"])
     p.add_argument("--check", action="store_true", help="只做前置自检，不训练")
     p.add_argument("--fixed-length", action="store_true",
-                   help="回到老行为：每条都补齐到 330 帧再训练（默认按有效帧裁剪）")
+                   help=f"回到老行为：每条都补齐到 {config.FEATURE['max_frames']} 帧再训练（默认按有效帧裁剪）")
     p.add_argument("--drop-truncated", action="store_true",
                    help="训练集剔除有效帧 >= max_frames 的满窗样本（句尾被硬截断的那批）")
     p.add_argument("--eval-drop-truncated", action="store_true",
