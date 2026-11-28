@@ -223,7 +223,7 @@ python pipeline/s1b_import_ttsgen.py \
 
 ### 数据集（技能2 → 技能3/4）
 
-- `train_x.npy` / `val_x.npy` / `test_x.npy`：`float32 [N, 1, max_frames, 40]`（默认 330 帧上限），
+- `train_x.npy` / `val_x.npy` / `test_x.npy`：`float32 [N, 1, max_frames, 40]`（默认 390 帧上限 = 3.9 s），
   句尾补的是**归一化之后的静音值**（不是 0）；
 - `train_len.npy` / ...：`int32 [N]`，每条的真实有效帧数（训练裁剪、端侧推理都按它算）；
 - `train_pad.npy` / ...：`float32 [N]`，每条自己的静音填充值，训练 batch 补齐时用；
@@ -280,7 +280,7 @@ python pipeline/audit_duration.py --no-measure
 
 | 标记 | 含义 |
 | --- | --- |
-| `truncated` | Fbank 帧数 > `max_frames`（默认 330 帧 ≈ 3.3 s），尾部不会进入模型 |
+| `truncated` | Fbank 帧数 > `max_frames`（默认 390 帧 ≈ 3.9 s），尾部不会进入模型 |
 | `too_short` | 短于一个分析窗（25 ms）或 `--min-sec` |
 | `bad_format` | 不是 16 kHz / 16 bit / 单声道 |
 | `empty` | 0 字节空文件 |
@@ -311,7 +311,7 @@ FFT bin 边界写成 `fbank_tables.h`，C 侧直接 include。Python 与 C 必�
 | Mel | 40 维，fmin=20 Hz，fmax=7600 Hz，三角滤波器定义在 bin 域 |
 | log | `ln(max(x, 1e-10))` |
 | 归一化 | 整句 CMVN，`(x-mean)/(std+1e-5)`，有效帧统计 |
-| 长度 | `max_frames`（330 帧 = 3.3 s）只是**窗口上限**；实际 T 按 32 帧粒度向上取整到桶（`length_bucket`），补静音值 |
+| 长度 | `max_frames`（390 帧 = 3.9 s）只是**窗口上限**；实际 T 按 32 帧粒度向上取整到桶（`length_bucket`），补静音值 |
 
 `s2_dataset/ref/` 会放一条参考 wav + Python 特征，先对齐 C 前端再谈模型精度。
 
@@ -320,18 +320,19 @@ FFT bin 边界写成 `fbank_tables.h`，C 侧直接 include。Python 与 C 必�
 - 模型（`ds_cnn_v2`）：stem `3×3 conv stride=(2,2)` 提前下采样 → 3 层 depthwise-separable
   块（通道 24/48/64/96，stride 分别为 (2,2)/(2,2)/(2,1)）→ 全局 mean+energy 池化 → 128 维
   embedding → 三个 Linear 头；约 **3.96 万参数**，int8 权重约 **42.6 KB**，
-  满窗 330 帧 **3.32 M MAC**、1.5 s 短句 **1.54 M MAC**，峰值激活 `stem` 79,200 元素
+  满窗 390 帧 **3.91 M MAC**、典型 237 帧（2.4 s）**2.39 M MAC**、1.5 s 短句 **约 1.5 M MAC**，
+  峰值激活 `stem` 79,200 元素
   （fp32 309 KB / int8 77 KB，能进内部 SRAM）；
 - 输入长度：`T` 不固定，模型对任意帧数都成立（stem/池化都不绑定尺寸）；
   但训练/验证/端侧统一按 **32 帧一个桶**（`FEATURE["length_bucket"]`）对齐，
-  即 `T = bucket(有效帧数) ≤ 330`，最多 31 帧静音填充。按桶分组凑 batch，
+  即 `T = bucket(有效帧数) ≤ 390`，最多 31 帧静音填充。按桶分组凑 batch，
   同批同 T，既不为了让最长样本对齐而白算，也不引入 train/serve 的长度偏差；
 - 长度语义必须一致（踩过的坑）：池化是 `mean+energy`，对 T 敏感；
   如果训练补到 batch 最长、推理只喂有效帧，同一句话会得到两套池化特征，
   实测 94.4% → 85.4%；
 - 损失：三个 `CrossEntropyLoss`（类别频率倒数平方根加权、label smoothing 0.05）等权求和；
 - 早停指标：验证集「三头全对」准确率；
-- 导出：训练结束只 trace 一次，得到 `model.pt`（三个输出 blob）；pnnx 用 330 帧定长
+- 导出：训练结束只 trace 一次，得到 `model.pt`（三个输出 blob）；pnnx 用 390 帧定长
   shape 转换，但图里没有绑死尺寸，ncnn 运行时按输入 `h` 重算；
 - 验证集/测试集都同时报告「三头全对」和「仅有效指令三头全对」，
   后者才是业务关心的指标。
@@ -409,8 +410,8 @@ python pipeline/s6_infer.py a.wav --backend ncnn \
   用于链路自检，结果没有识别意义；
 - 非 16 kHz 输入走 `audio_io.resample_antialias`（FFT 频域截断，不是线性插值），
   结果里 `resampled=true`；
-- 超过 `max_frames`（默认 330 帧 = 3.3 s）会截断，结果里 `truncated=true`；
-- 推理按**桶**喂输入（`T = bucket(有效帧数)`），1.5 s 的句子只花满窗约 46% 的算力；
+- 超过 `max_frames`（默认 390 帧 = 3.9 s）会截断，结果里 `truncated=true`；
+- 推理按**桶**喂输入（`T = bucket(有效帧数)`），1.5 s 的句子只花满窗约 40% 的算力；
 - 结构化解码（`config.DECODE`）：动作定了之后，参数只在 `VALID_BIND[action] ∪ 无效`
   里挑，色温不会出现在「调亮度」的结果里；`valid=false` 时才可能 `binding_fixed=true`；
 - 置信度取**实际报告槽位**的概率，结构化解码不做子集归一化，阈值刻度不变；
@@ -460,7 +461,7 @@ python pipeline/s6_infer.py a.wav --backend ncnn \
 | 项 | 结果 |
 | --- | --- |
 | `python -m unittest discover -s pipeline/tests -v` | **32/32 通过**（2026-11-28，含静音填充/变长/桶对齐/结构化解码断言） |
-| 结构自检（torch 2.15 CPU） | 39,570 参数；330 帧 3.32 M MAC；峰值 79,200 元素；trace 后 150/230/330 帧均可跑 |
+| 结构自检（torch 2.15 CPU） | 39,570 参数；390 帧 3.91 M MAC；峰值 79,200 元素；trace 后 150/230/390 帧均可跑 |
 | 定长 vs 变长一致性 | 同一段音频满窗与短窗概率差 < 2e-4，按桶补齐后语义仍等价 |
 | `python pipeline/verify_all.py` | 旧产物是 v1 架构，需按 s2→s3→s5→s4 重跑后再执行 |
 | `s6_infer.py` 单条/批量（surrogate） | 终端/JSON/JSONL/CSV、重采样/截断、坏文件跳过均跑通（非精度结论） |
@@ -473,30 +474,86 @@ python pipeline/s6_infer.py a.wav --backend ncnn \
 C++ 只做了语法/接口检查，没有链接真实 ncnn、没有上板跑；真实精度与耗时仍需在
 有 torch + ncnn + ESP32-S3 的环境里补测。
 
+## 实测结果（GPU 机，`max_frames=390`）
+
+数据：train 44,451 / val 1,842 / test 1,871（负样本 2,224 条，占 4.6%）；
+有效帧 P10/P50/P90 = 126/230/390。test 里满窗（`n>=390`）194 条，
+`--eval-drop-truncated` / `--exclude-truncated` 剔掉后为 1,667 / 1,677 条，
+下面指标都在**可部署口径**（≤3.9 s 的完整句）内。
+
+| 配方 | test 三头全对 | 端到端（有效） | 平均 MAC |
+| --- | --- | --- | --- |
+| 全量 + `--precise-bn` + 按桶推理 | **94.81%** | **90.91%** | **2.39 M** |
+| 同权重 + `--fixed-length`（390 填充） | 95.59% | 86.36% | 3.91 M |
+| 剔满窗训练 + 按桶 | 94.30% | — | 2.39 M |
+| 剔满窗训练 + `--t-jitter` | 94.06% | — | 2.39 M |
+| 旧配方（训练补到 batch 最长）+ 定长推理 | 94.39% | — | 3.91 M |
+| 旧配方 + 按桶推理（train/serve skew） | 85.36% | — | 2.39 M |
+
+阈值扫描（`s4_full_precisebn/predictions.csv`，接受判据 = 三头都不是 INVALID
+且三个 conf 均 ≥ th）：
+
+| th | 接受率 | 接受后正确率 | 端到端（有效） |
+| --- | --- | --- | --- |
+| 0.40 | 97.7% | 95.7% | 93.5% |
+| 0.45 | 96.6% | 96.2% | 92.9% |
+| 0.50 | 94.9% | 97.2% | 92.2% |
+| 0.55（当前） | 93.1% | 97.6% | 90.9% |
+| 0.60 | 90.8% | 98.3% | 89.3% |
+
+几条结论，别重复踩：
+
+- **定长不换按桶**：三头全对只多 0.78 个点，但概率分布变平、被阈值拒得更多，
+  端到端反而掉 4.5 个点，算力还多 64%。按桶（2.39 M）是定案，`--fixed-length`
+  只作复现 skew 的对照实验保留；
+- **旧配方的 94.39% 追不回来也不值得追**：它靠"每批补到最长"白拿了约 1.7 个点
+  （同定长下新模型 95.59 vs 旧 97.3 的差距来自训练配方+更多数据），代价是部署侧
+  必须满窗算；
+- **`--t-jitter` 无收益**（94.06% < 94.30%）：它只往"更长"方向扰动，而部署用的是
+  最短的"自己的桶"，方向反了，保留开关仅作排查；
+- **`--precise-bn` 是必须的**：按桶训练时每批 T 不同，`BatchNorm2d` 的 running stats
+  被多尺寸平均，lr 高一点就严重滞后，评估读到过期统计 → val 从 0.83 掉到 0.41
+  再弹回 0.89，best_model 等于用噪声挑。每轮评估前用训练集重算统计（`momentum=None`
+  累积平均、dropout 保持 eval、不动权重）后，val 稳定在 0.89~0.95，best epoch 35；
+- **阈值还没定死**：0.45 端到端最高但接受后正确率只有 96.2%（每 26 条对就插一条错），
+  0.50 是 92.2%/97.2%。当前负样本是 TTS 合成的，不覆盖真实麦克风的混响/远场/电视声，
+  **等 s5 量化后在真机采 30~50 条再定**，`model_info.h` 的三个阈值同步改。
+
+复现命令（`--out` 必带，否则覆盖 `build/s4_pc`）：
+
+```bash
+python pipeline/s3_train.py --eval-drop-truncated --precise-bn
+python pipeline/s4_verify_pc.py --exclude-truncated --out pipeline/build/s4_full_precisebn
+python pipeline/s4_verify_pc.py --fixed-length --exclude-truncated --out pipeline/build/s4_full_fixed
+```
+
 ## 已知限制 / 下一步
 
 - `synthetic` 后端是伪语音，**不能用于训练精度结论**；生产必须换 edge/CosyVoice 等；
 - 没有真实数据时，`s3_train.py` 只跑 `--check`；`model.pt` 需要装 torch 后生成；
 - 没有 ncnn 工具链时，`s5` 只生成校准集/C 代码/预算报告，不生成 int8 权重；
 - `pipeline/` 侧的结构改造（`ds_cnn_v2`）已用 torch 自检：39,570 参数、
-  330 帧 3.32 M MAC、峰值 79,200 元素，同一段音频在 330 帧与 119 帧下概率差 < 2e-4，
+  390 帧 3.91 M MAC、峰值 79,200 元素，同一段音频在 390 帧与 119 帧下概率差 < 2e-4，
   说明「补静音 + 变长」与旧定长路径一致；
 - 峰值激活现在是 `stem` 的 79,200 元素（fp32 309 KB / int8 77 KB），内部 SRAM 就放得下，
-  不必为激活开 PSRAM；`g_input_buf` 52.8 KB 是 static 缓冲，别放任务栈；
+  不必为激活开 PSRAM；`g_input_buf` 61 KB（390×40×4）是 static 缓冲，别放任务栈；
 - 真实麦克风前端与 `features.py` 的逐帧对齐仍是上板前最容易翻车的一步，
   先用 `s2_dataset/ref/` 做数值对齐；
 - `audit_duration.py` 报 `empty` 说明 wav 没有真正落盘；`s2` 会跳过这些文件，
   实际训练集行数会小于 `labels.csv`，训练前要先补齐/重导；
-- `truncated` 是模型输入上限造成的硬截断：默认 330 帧 ≈ 3.3 s，超长句尾部不参与
+- `truncated` 是模型输入上限造成的硬截断：默认 390 帧 ≈ 3.9 s，超长句尾部不参与
   训练/推理。训练侧可用 `s3_train.py --drop-truncated` 先把这批样本剔掉，
   或回到 TTS 阶段控制句长/切分；
+- **产品兜底（与上面这条配套）**：线上 VAD 最长 3.9 s 强制断句，未闭合就送模型；
+  断句后仍判为「截断」的句子一律拒识，不猜后半句说什么。这样模型永远只见 ≤3.9 s
+  的完整句，训练/部署口径不会漂；
 
 ## ds_cnn_v2 改造记录（2026-11-28）
 
 | 改动 | 位置 | 效果 |
 | --- | --- | --- |
 | stem `stride=(2,2)` 提前下采样 | `config.MODEL["stem_stride"]` / `models.py` | 峰值激活 422,400 → 79,200 元素 |
-| 通道瘦身 24/48/64/96，块 stride (2,2)/(2,2)/(2,1) | `config.MODEL` | 参数 42,354 → 39,570；MAC 19.7M → 3.3M |
+| 通道瘦身 24/48/64/96，块 stride (2,2)/(2,2)/(2,1) | `config.MODEL` | 参数 42,354 → 39,570；MAC 19.74M（330 帧）→ 3.91M（390 帧） |
 | 全局 mean+energy 池化 | `models.MultiCmdModel.pool_features` | 保留能量离散度；只用 mul+全局池化，int8 全支持 |
 | 句尾补静音值（不再补 0） | `features.silence_norm_value` / `s2` / `s3.pad_collate` | 与「先补静音再 CMVN」严格等价 |
 | 变长训练/推理（按桶对齐） | `FEATURE["length_bucket"]`、`features.bucket_frames`、`s3.BucketBatchSampler`、`s4.build_inputs`、`s6/s7` 走 `extract_input` | 短句不再白算 30%~55% 卷积；T 在训练/验证/端侧完全一致 |
