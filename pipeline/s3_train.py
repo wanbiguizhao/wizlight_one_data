@@ -290,6 +290,33 @@ def check(args):
 # ==========================================================================
 # 评估
 # ==========================================================================
+def precise_bn(model, loader, device):
+    """用训练集重算 BN 的 running_mean/var（momentum=None 的累积平均）。
+
+    为什么需要：batch 按桶组织，每个 batch 的 T 不同，BN 滑动统计在多个空间尺寸
+    之间被平均，lr 一高就严重滞后于当前权重；评估时用的是这些过期统计，
+    val 于是会在相邻 epoch 之间抖 40 个点，连 best_model 都挑错。
+    这里只重算统计，不动权重；dropout 等模块保持 eval 状态，避免统计里混进
+    训练态的激活分布。
+    """
+    import torch
+    import torch.nn as nn
+
+    bns = [m for m in model.modules() if isinstance(m, nn.BatchNorm2d)]
+    if not bns:
+        return
+    model.eval()
+    for m in bns:
+        m.reset_running_stats()
+        m.momentum = None      # 累积平均：等于对全训练集算真实均值/方差
+        m.train()
+    with torch.no_grad():
+        for x, _ in loader:
+            model(x.to(device))
+    for m in bns:
+        m.momentum = 0.1       # 恢复默认，后续训练继续滑动更新
+
+
 def evaluate(model, loader, device, criterions=None):
     import torch
 
@@ -446,6 +473,8 @@ def train(args):
             seen += x.size(0)
 
         train_loss = loss_sum / max(1, seen)
+        if args.precise_bn:
+            precise_bn(model, train_loader, device)
         val = evaluate(model, val_loader, device, criterions=criterions)
         scheduler.step(val["joint_valid_acc"])
         lr = optimizer.param_groups[0]["lr"]
@@ -593,8 +622,10 @@ def build_parser():
     p.add_argument("--eval-drop-truncated", action="store_true",
                    help="验证/测试也剔除满窗样本（报「可部署口径」，报告里两组数并列）")
     p.add_argument("--t-jitter", action="store_true",
-                   help="训练时把 batch 随机加长 0~k 个桶（让模型见过句尾多一段静音，"
-                        "推理仍按自己的桶跑）")
+                   help="训练时把 batch 随机加长 0~k 个桶（实测无收益：池化对越长越偏，"
+                        "部署用的又是最短情形，只在排查时用）")
+    p.add_argument("--precise-bn", action="store_true",
+                   help="每轮评估前用训练集重算 BN 统计（消掉 val 大幅震荡，让 best_model 选得准）")
     p.add_argument("--target-valid-acc", type=float, default=0.0,
                    help="验证集有效指令全对率低于该值时返回码 1")
     return p
