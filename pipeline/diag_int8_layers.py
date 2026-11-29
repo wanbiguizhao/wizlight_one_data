@@ -83,8 +83,10 @@ def main(argv=None):
     net32 = load_net(fp32_param, fp32_bin)
     net8 = load_net(i8_param, i8_bin)
 
-    num = {b: 0.0 for b in blobs}
-    den = {b: 0.0 for b in blobs}
+    num = {b: 0.0 for b in blobs}      # Σ||c - a||²
+    den = {b: 0.0 for b in blobs}      # Σ||a||²
+    dot = {b: 0.0 for b in blobs}      # Σ<a, c>
+    nn = {b: 0.0 for b in blobs}       # Σ||c||²
     amax32 = {b: 0.0 for b in blobs}
     miss = set()
 
@@ -101,26 +103,34 @@ def main(argv=None):
                 continue
             num[b] += float(np.sum((c - a) ** 2))
             den[b] += float(np.sum(a ** 2))
+            dot[b] += float(np.sum(a * c))
+            nn[b] += float(np.sum(c ** 2))
             amax32[b] = max(amax32[b], float(np.max(np.abs(a))) if a.size else 0.0)
 
     rows = []
     for b in blobs:
-        if b in miss or den[b] <= 0:
+        if b in miss or den[b] <= 0 or nn[b] <= 0:
             continue
-        rel = (num[b] / den[b]) ** 0.5
-        rows.append((rel, b, amax32[b]))
+        raw = (num[b] / den[b]) ** 0.5
+        # 中间 blob 里 ncnn 可能直接存 int8（按 127/max 缩放），数量级天然对不上。
+        # 拟合最优缩放 alpha = <a,c>/||c||²，扣掉它之后的残差才是真误差。
+        alpha = dot[b] / nn[b]
+        resid = (den[b] - 2.0 * alpha * dot[b] + alpha * alpha * nn[b])
+        resid = (max(resid, 0.0) / den[b]) ** 0.5
+        rows.append((resid, raw, alpha, b, amax32[b]))
 
     rows.sort(reverse=True)
     if args.top:
         rows = rows[: args.top]
 
-    print(f"  {'blob':<16} {'相对误差':>9} {'fp32 absmax':>12}")
-    for rel, name, mx in rows:
-        print(f"  {name:<16} {rel:8.2%} {mx:12.4f}")
+    print(f"  {'blob':<6} {'真误差':>8} {'原始比':>8} {'alpha':>7} {'fp32 absmax':>12}")
+    for resid, raw, alpha, name, mx in rows:
+        print(f"  {name:<6} {resid:7.2%} {raw:7.0%} {alpha:7.3f} {mx:12.4f}")
     if miss:
         print(f"  [跳过 {len(miss)} 个 blob：int8 模型里缺失或形状不符]")
-    print("\n判读：相对误差 <1% 的层无碍；某一层突然明显高于同量级的前后层，"
-          "就是它的 scale 把动态范围裁掉了，可单独放宽或让它回 fp32。")
+    print("\n判读：alpha ≈ 1 时两列等价；alpha 明显偏离 1（如 8 倍、29 倍）说明该 blob"
+          "在 int8 模型里直接存整数，「原始比」无意义，只看「真误差」。"
+          "真误差 <2% 的层无碍，某一层明显高于前后层才是量化把它裁坏了。")
 
 
 if __name__ == "__main__":
