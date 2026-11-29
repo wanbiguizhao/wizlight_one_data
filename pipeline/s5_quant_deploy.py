@@ -75,6 +75,15 @@ def run_cmd(cmd, cwd, timeout=1800):
         return {"cmd": cmd, "returncode": -1, "stderr_tail": str(exc)}
 
 
+def count_int8_tags(param_path):
+    """数 param 里带 int8_scale_term 的层，用来判断量化是否真的生效。"""
+    try:
+        with open(param_path, "r", encoding="utf-8", errors="ignore") as f:
+            return sum(1 for line in f if "int8_scale_term" in line)
+    except OSError:
+        return 0
+
+
 def fail_reason(result, label):
     """把子进程的失败原因写进 reason 并立刻打到终端。
 
@@ -275,10 +284,18 @@ def run(args):
                 "model_int8.param", "model_int8.bin", os.path.abspath(table),
             ], out_dir)
             result["name"] = "ncnn2int8"
-            ok = os.path.exists(int8_param) and os.path.exists(int8_bin)
-            result["status"] = "ok" if ok else "failed"
-            if not ok:
+            ok = (result.get("returncode") == 0
+                  and os.path.exists(int8_param) and os.path.exists(int8_bin))
+            tags = count_int8_tags(int8_param) if os.path.exists(int8_param) else 0
+            # 文件生成 + 退出码 0 不代表量化成功：ncnn2int8 在 table 里查不到
+            # 对应层时会原地写出一份「没有 int8_scale_term」的 param，
+            # 结果就是拿 fp32 权重冒充 int8（实测 bin 大小 79,476 字节一模一样）。
+            result["status"] = "ok" if (ok and tags > 0) else "failed"
+            if result["status"] == "failed":
                 result["reason"] = fail_reason(result, "ncnn2int8")
+                result["reason"] += f"；输出 param 的 int8_scale_term 计数 = {tags}"
+            else:
+                result["reason"] = f"{tags} 个层带 int8_scale_term"
             steps.append(result)
         else:
             missing = []
