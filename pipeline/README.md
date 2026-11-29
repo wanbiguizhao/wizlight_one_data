@@ -321,8 +321,8 @@ FFT bin 边界写成 `fbank_tables.h`，C 侧直接 include。Python 与 C 必�
   块（通道 24/48/64/96，stride 分别为 (2,2)/(2,2)/(2,1)）→ 全局 mean+energy 池化 → 128 维
   embedding → 三个 Linear 头；约 **3.96 万参数**，int8 权重约 **42.6 KB**，
   满窗 390 帧 **3.91 M MAC**、典型 237 帧（2.4 s）**2.39 M MAC**、1.5 s 短句 **约 1.5 M MAC**，
-  峰值激活 `stem` 79,200 元素
-  （fp32 309 KB / int8 77 KB，能进内部 SRAM）；
+  峰值激活 `stem` 93,600 元素（390 帧；330 帧时为 79,200）
+  （fp32 365.6 KB / int8 91.4 KB，上板用 int8 那份，内部 SRAM 放得下）；
 - 输入长度：`T` 不固定，模型对任意帧数都成立（stem/池化都不绑定尺寸）；
   但训练/验证/端侧统一按 **32 帧一个桶**（`FEATURE["length_bucket"]`）对齐，
   即 `T = bucket(有效帧数) ≤ 390`，最多 31 帧静音填充。按桶分组凑 batch，
@@ -446,7 +446,7 @@ python pipeline/s6_infer.py a.wav --backend ncnn \
 5. **校准集分层抽取**：不是纯随机，尽量覆盖每个类别；
 6. **三头显式加 INVALID 类**：负样本三头都标 INVALID，推理时统一过滤；
 7. **TorchScript 只在训练结束导出一次**：不在每个 epoch 里 trace；
-8. **参数量/内存先算再训**：3.96 万参数、42.6 KB int8、峰值激活 309 KB，
+8. **参数量/内存先算再训**：3.96 万参数、42.6 KB int8、峰值激活 365.6 KB（fp32）/ 91.4 KB（int8），
    上板前就能判断预算；
 9. **C 侧输入布局显式约定**：`ncnn::Mat(w=F, h=T, c=1)`，`h` 是**补到桶之后的帧数**，
    与 `[1,1,T,F]` 对齐；`T` 由前端按 `VC_INPUT_BUCKET`（32 帧）取整，`VC_INPUT_T` 只是上限；
@@ -461,7 +461,7 @@ python pipeline/s6_infer.py a.wav --backend ncnn \
 | 项 | 结果 |
 | --- | --- |
 | `python -m unittest discover -s pipeline/tests -v` | **32/32 通过**（2026-11-28，含静音填充/变长/桶对齐/结构化解码断言） |
-| 结构自检（torch 2.15 CPU） | 39,570 参数；390 帧 3.91 M MAC；峰值 79,200 元素；trace 后 150/230/390 帧均可跑 |
+| 结构自检（torch 2.15 CPU） | 39,570 参数；390 帧 3.91 M MAC；峰值 93,600 元素；trace 后 150/230/390 帧均可跑 |
 | 定长 vs 变长一致性 | 同一段音频满窗与短窗概率差 < 2e-4，按桶补齐后语义仍等价 |
 | `python pipeline/verify_all.py` | 旧产物是 v1 架构，需按 s2→s3→s5→s4 重跑后再执行 |
 | `s6_infer.py` 单条/批量（surrogate） | 终端/JSON/JSONL/CSV、重采样/截断、坏文件跳过均跑通（非精度结论） |
@@ -533,9 +533,9 @@ python pipeline/s4_verify_pc.py --fixed-length --exclude-truncated --out pipelin
 - 没有真实数据时，`s3_train.py` 只跑 `--check`；`model.pt` 需要装 torch 后生成；
 - 没有 ncnn 工具链时，`s5` 只生成校准集/C 代码/预算报告，不生成 int8 权重；
 - `pipeline/` 侧的结构改造（`ds_cnn_v2`）已用 torch 自检：39,570 参数、
-  390 帧 3.91 M MAC、峰值 79,200 元素，同一段音频在 390 帧与 119 帧下概率差 < 2e-4，
+  390 帧 3.91 M MAC、峰值 93,600 元素，同一段音频在 390 帧与 119 帧下概率差 < 2e-4，
   说明「补静音 + 变长」与旧定长路径一致；
-- 峰值激活现在是 `stem` 的 79,200 元素（fp32 309 KB / int8 77 KB），内部 SRAM 就放得下，
+- 峰值激活现在是 `stem` 的 93,600 元素（390 帧；fp32 365.6 KB / int8 91.4 KB），上板用 int8 那份，
   不必为激活开 PSRAM；`g_input_buf` 61 KB（390×40×4）是 static 缓冲，别放任务栈；
 - 真实麦克风前端与 `features.py` 的逐帧对齐仍是上板前最容易翻车的一步，
   先用 `s2_dataset/ref/` 做数值对齐；
@@ -552,7 +552,7 @@ python pipeline/s4_verify_pc.py --fixed-length --exclude-truncated --out pipelin
 
 | 改动 | 位置 | 效果 |
 | --- | --- | --- |
-| stem `stride=(2,2)` 提前下采样 | `config.MODEL["stem_stride"]` / `models.py` | 峰值激活 422,400 → 79,200 元素 |
+| stem `stride=(2,2)` 提前下采样 | `config.MODEL["stem_stride"]` / `models.py` | 峰值激活 422,400 → 79,200 元素（同 330 帧口径） |
 | 通道瘦身 24/48/64/96，块 stride (2,2)/(2,2)/(2,1) | `config.MODEL` | 参数 42,354 → 39,570；MAC 19.74M（330 帧）→ 3.91M（390 帧） |
 | 全局 mean+energy 池化 | `models.MultiCmdModel.pool_features` | 保留能量离散度；只用 mul+全局池化，int8 全支持 |
 | 句尾补静音值（不再补 0） | `features.silence_norm_value` / `s2` / `s3.pad_collate` | 与「先补静音再 CMVN」严格等价 |
