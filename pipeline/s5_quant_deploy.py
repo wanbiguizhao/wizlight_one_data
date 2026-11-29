@@ -199,6 +199,17 @@ def run(args):
     table = os.path.join(out_dir, "model.table")
     if args.table and os.path.exists(args.table) and os.path.abspath(args.table) != table:
         shutil.copy2(args.table, table)
+    else:
+        # 清掉上一轮残留的表：ncnn2table 失败时留下的残表只有激活行，
+        # 会被 gen_table 当成 base_table 继承，等于权重 scale 全缺。
+        if os.path.exists(table):
+            os.remove(table)
+
+    # 假 int8 也要清：上一轮 ncnn2int8 一层没量化时留下的 bin 与 fp32 同大小，
+    # 不清掉就会被第 5 步「用真实文件大小修正预算」当成真结果读进去。
+    for stale in (int8_param, int8_bin):
+        if os.path.exists(stale):
+            os.remove(stale)
 
     quant.write_model_info(
         os.path.join(esp32_dir, "model_info.h"),
