@@ -211,7 +211,15 @@ def run(args):
         if pnnx and os.path.exists(torchscript):
             c, t, f = config.input_shape()
             nchw = f"[1,{c},{t},{f}]"
-            result = run_cmd([pnnx, "model.pt", f"inputshape={nchw}"], out_dir)
+            cmd = [pnnx, "model.pt", f"inputshape={nchw}"]
+            if args.pnnx_fp16:
+                cmd.append("fp16=1")
+            else:
+                # 默认 fp16=0：gen_table 要从 .bin 里按 fp32 逐通道读权重算
+                # per-channel scale，fp16 存的 bin 会被读成乱码 → 表里没有权重行
+                # → ncnn2int8 一层都不量化却 0 退出。部署反正用 int8，不必省这点体积。
+                cmd.append("fp16=0")
+            result = run_cmd(cmd, out_dir)
             result["name"] = "pnnx"
             ok = os.path.exists(ncnn_param) and os.path.exists(ncnn_bin)
             result["status"] = "ok" if ok else "failed"
@@ -483,6 +491,9 @@ def build_parser():
     p.add_argument("--output-blobs", default="",
                    help="留空则从 model.ncnn.param 反读（pnnx 一般是 out0,out1,out2）")
     p.add_argument("--pnnx", default="", help="pnnx 可执行文件路径（默认查 PATH）")
+    p.add_argument("--pnnx-fp16", type=int, default=0, choices=[0, 1],
+                   help="pnnx 导出权重是否用 fp16 存 .bin（默认 0）；"
+                        "开成 1 会省一半体积，但 gen_table 读不了权重、量化会被整层跳过")
     p.add_argument("--ncnn2table", default="", help="ncnn2table 可执行文件路径")
     p.add_argument("--ncnn2int8", default="", help="ncnn2int8 可执行文件路径")
     p.add_argument("--table", default="", help="已生成的校准表 .table 路径")
