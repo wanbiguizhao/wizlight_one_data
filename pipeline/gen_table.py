@@ -217,7 +217,7 @@ def load_calib(npy_list_path, limit=0):
 # ==========================================================================
 def build_table(param_path, bin_path, npy_list_path, out_table,
                 base_table=None, limit=0, margin=1.0, verbose=True,
-                recompute_weights=False, percentile=99.99):
+                recompute_weights=False, percentile=99.99, percentile_map=None):
     """生成 .table，返回诊断 dict。
 
     激活 scale 用高分位（默认 p99.99）而不是 absmax：fbank 特征和 ReLU 输出的分布
@@ -289,6 +289,14 @@ def build_table(param_path, bin_path, npy_list_path, out_table,
         if blob not in act_max or act_max[blob] <= 1e-8:
             continue
         used = act_max[blob]
+        # 逐层覆盖分位点：长尾特别重的层（如 mean×energy 的 mul）用全局 p99.99
+        # 会把真实峰值裁掉数倍，这类层单独给 absmax 更稳。
+        pct = (percentile_map or {}).get(layer["name"], percentile)
+        if pct != percentile and blob in stats:
+            # 100 = 用实测 absmax（完全不裁长尾）；其它值按该层自己的分位点取
+            used = stats[blob]["absmax"] if pct >= 100 else quantile_of(stats[blob], pct)
+            if used <= 1e-8:
+                used = act_max[blob]
         scale = 127.0 / (used * margin)
         # 表里的 key 必须是层名：pnnx 导出的中间 blob 是数字编号（1、2、3…），
         # 而 ncnn2int8 是按层名查 scale 的，写 blob 名会导致所有层都"没有 scale param"。
@@ -446,6 +454,8 @@ def main(argv=None):
     p.add_argument("--margin", type=float, default=1.0)
     p.add_argument("--percentile", type=float, default=99.99,
                    help="激活 scale 的分位点（默认 99.99；100 = 用 absmax，实测掉点严重）")
+    p.add_argument("--pct-map", default="",
+                   help='逐层覆盖分位点，如 "mul_0=100"（100=absmax）；多个用逗号分隔')
     p.add_argument("--report", default="", help="诊断 JSON 输出路径")
     p.add_argument("--check", default="", help="校验模式：给一个 .table，输出是否截断")
     args = p.parse_args(argv)
@@ -469,11 +479,20 @@ def main(argv=None):
 
     out = args.out if os.path.isabs(args.out) else os.path.join(d, args.out)
     base = args.base_table or os.path.join(d, "model.table")
+    pct_map = {}
+    for item in (args.pct_map or "").split(","):
+        if "=" in item:
+            name, _, val = item.partition("=")
+            try:
+                pct_map[name.strip()] = float(val)
+            except ValueError:
+                print(f"[警告] --pct-map 里的 {item!r} 不是 层名=数值，已忽略")
     report = build_table(param, binary, npy_list, out,
                          base_table=base, limit=args.limit,
                          margin=args.margin,
                          recompute_weights=args.recompute_weights,
-                         percentile=args.percentile)
+                         percentile=args.percentile,
+                         percentile_map=pct_map)
     if args.report:
         path = args.report if os.path.isabs(args.report) else os.path.join(d, args.report)
         with open(path, "w", encoding="utf-8") as f:

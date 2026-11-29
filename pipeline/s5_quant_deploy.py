@@ -282,8 +282,17 @@ def run(args):
         elif can_table:
             try:
                 import gen_table
+                pct_map = {}
+                for item in (args.pct_map or "").split(","):
+                    if "=" in item:
+                        name, _, val = item.partition("=")
+                        try:
+                            pct_map[name.strip()] = float(val)
+                        except ValueError:
+                            pass
                 kwargs = dict(base_table=table if os.path.exists(table) else None,
-                              limit=args.calib_limit, percentile=args.percentile)
+                              limit=args.calib_limit, percentile=args.percentile,
+                              percentile_map=pct_map)
                 rep = gen_table.build_table(ncnn_param, ncnn_bin, npy_list, table, **kwargs)
                 missing_w = [d for d in rep["layers"]
                              if d.get("kind") == "weights" and d.get("note") == "缺少权重 scale"]
@@ -539,6 +548,8 @@ def build_parser():
     p.add_argument("--percentile", type=float, default=99.99,
                    help="激活 scale 分位点（默认 99.99；100=absmax，实测掉点严重）")
     p.add_argument("--calib-limit", type=int, default=0)
+    p.add_argument("--pct-map", default="",
+                   help='逐层覆盖激活分位点，如 "mul_0=100"（100=absmax）；逗号分隔多层')
     p.add_argument("--disable-esp-nn", action="store_true",
                    help="ncnn port 不支持 use_esp_nn 时使用")
     p.add_argument("--dry-run", action="store_true", help="只生成产物，不调用外部工具")
