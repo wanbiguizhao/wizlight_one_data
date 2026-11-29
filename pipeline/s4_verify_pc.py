@@ -369,12 +369,14 @@ def run(args):
         # 同一份概率扫一遍门槛，就能看出该把阈值挪到哪里。
         seq = [float(v) for v in args.thr_sweep.split(",") if v.strip()]
         common.banner("阈值扫描（同一份概率，不重跑推理）")
-        print(f"  {'thr':>5} {'接受率':>7} {'三头全对':>8} {'端到端':>7} {'误触发':>7}")
+        print(f"  {'thr':>5} {'指令接受率':>10} {'三头全对':>8} {'端到端':>7} {'误触发':>7}")
         for thr in seq:
             m, _, _ = compute_metrics(
                 probs, y, sample_rows,
                 {"room": thr, "action": thr, "param": thr}, structured=structured)
-            print(f"  {thr:5.2f} {m['accept_rate']:6.1%} "
+            # 只算真指令（分母不含负样本），否则负样本全被拒会把接受率压得很低
+            cmd_accept = 1.0 - m["false_reject_rate"]
+            print(f"  {thr:5.2f} {cmd_accept:9.1%} "
                   f"{m['joint_valid_acc']:7.1%} {m['e2e_valid_acc']:6.1%} "
                   f"{m['false_accept_rate']:6.1%}")
         metrics["thr_sweep"] = seq
