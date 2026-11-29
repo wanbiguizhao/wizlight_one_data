@@ -32,12 +32,17 @@ import slots
 # 工具
 # ==========================================================================
 def find_tool(explicit, name):
-    """按 --参数 > PATH > 仓库 tool\\ 目录（pnnx/ncnn 预编译包解压在里面）找可执行文件。"""
+    """按 --参数 > PATH > 仓库 tool/ 目录（pnnx/ncnn 预编译包解压在里面）找可执行文件。
+
+    一律返回**绝对路径**：run_cmd 会把 cwd 切到产物目录，此时命令行里传来的
+    `../tool/pnnx/...` 这类相对路径会指向别处，子进程直接 FileNotFoundError，
+    表现成「pnnx failed」但看不到原因（踩过）。
+    """
     if explicit:
-        return explicit if os.path.exists(explicit) else None
+        return os.path.abspath(explicit) if os.path.exists(explicit) else None
     found = shutil.which(name)
     if found:
-        return found
+        return os.path.abspath(found)
     tool_root = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "tool")
     if not os.path.isdir(tool_root):
         return None
