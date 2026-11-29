@@ -236,7 +236,10 @@ def build_table(param_path, bin_path, npy_list_path, out_table,
     if recompute_weights:
         for wb in (2, 4):
             try:
-                sc, left = median_weight_scales_bin_for(param_path, bin_path, wb)
+                # 试探阶段会把 fp32 的 bin 当成 fp16 读，读出 NaN 属正常现象，
+                # 这里静音即可；最终按「剩余字节 ≤64」选定真实宽度。
+                with np.errstate(invalid="ignore", divide="ignore"):
+                    sc, left = median_weight_scales_bin_for(param_path, bin_path, wb)
             except Exception:
                 continue
             if w_scales is None:
