@@ -75,6 +75,16 @@ def run_cmd(cmd, cwd, timeout=1800):
         return {"cmd": cmd, "returncode": -1, "stderr_tail": str(exc)}
 
 
+def table_has_weights(table_path):
+    """表里必须有 "<layer>_param_0" 权重行；只剩激活行时 ncnn2int8 会一层都不量化。"""
+    try:
+        with open(table_path, "r", encoding="utf-8", errors="ignore") as f:
+            return any(line.split(" ", 1)[0].endswith("_param_0")
+                       for line in f if line.strip())
+    except OSError:
+        return False
+
+
 def count_int8_tags(param_path):
     """数 param 里带 int8_scale_term 的层，用来判断量化是否真的生效。"""
     try:
@@ -256,22 +266,29 @@ def run(args):
         elif can_table:
             try:
                 import gen_table
-                rep = gen_table.build_table(
-                    ncnn_param, ncnn_bin, npy_list, table,
-                    base_table=table if os.path.exists(table) else None,
-                    limit=args.calib_limit,
-                    percentile=args.percentile,
-                )
+                kwargs = dict(base_table=table if os.path.exists(table) else None,
+                              limit=args.calib_limit, percentile=args.percentile)
+                rep = gen_table.build_table(ncnn_param, ncnn_bin, npy_list, table, **kwargs)
                 missing_w = [d for d in rep["layers"]
                              if d.get("kind") == "weights" and d.get("note") == "缺少权重 scale"]
-                with open(os.path.join(out_dir, "table_report.json"), "w", encoding="utf-8") as f:
-                    json.dump(rep, f, ensure_ascii=False, indent=2)
                 reason = (f"实测 {len([d for d in rep['layers'] if d.get('kind') != 'weights'])} 个 blob，"
                           f"激活分位 p{args.percentile:g}")
+                if missing_w:
+                    # 残留的旧表（典型是 ncnn2table 失败留下的 375 字节残表）里只有激活行、
+                    # 没有 "<layer>_param_0" 权重行，继承不到 scale 就跟没表一样：
+                    # ncnn2int8 会一层都不量化却 0 退出。这时直接从 .bin 重算权重 scale
+                    # （gen_table 会试 2/4 字节两种宽度，fp16 的 bin 也能读）。
+                    rep = gen_table.build_table(ncnn_param, ncnn_bin, npy_list, table,
+                                                recompute_weights=True, **kwargs)
+                    missing_w = [d for d in rep["layers"]
+                                 if d.get("kind") == "weights" and d.get("note") == "缺少权重 scale"]
+                    reason += "；旧表无权重行，已改从 .bin 重算权重 scale"
+                with open(os.path.join(out_dir, "table_report.json"), "w", encoding="utf-8") as f:
+                    json.dump(rep, f, ensure_ascii=False, indent=2)
                 status = "ok"
                 if missing_w:
-                    status = "partial"
-                    reason += f"；{len(missing_w)} 层缺权重 scale（无旧表可继承），需先跑一次 ncnn2table"
+                    status = "failed"
+                    reason += f"；{len(missing_w)} 层仍缺权重 scale，量化会被整层跳过"
                 steps.append({"name": "gen_table", "status": status, "reason": reason})
             except Exception as exc:
                 steps.append({"name": "gen_table", "status": "failed", "reason": str(exc)})
@@ -286,7 +303,8 @@ def run(args):
                 "reason": "缺少 " + "、".join(missing),
             })
             
-        if ncnn2int8 and os.path.exists(ncnn_param) and os.path.exists(ncnn_bin) and os.path.exists(table):
+        has_w = os.path.exists(table) and table_has_weights(table)
+        if ncnn2int8 and os.path.exists(ncnn_param) and os.path.exists(ncnn_bin) and has_w:
             result = run_cmd([
                 ncnn2int8, "model.ncnn.param", "model.ncnn.bin",
                 "model_int8.param", "model_int8.bin", os.path.abspath(table),
@@ -311,6 +329,8 @@ def run(args):
                 missing.append("ncnn2int8")
             if not os.path.exists(table):
                 missing.append("model.table")
+            elif not has_w:
+                missing.append("model.table 里没有 <层名>_param_0 权重行")
             if not (os.path.exists(ncnn_param) and os.path.exists(ncnn_bin)):
                 missing.append("ncnn param/bin")
             steps.append({
