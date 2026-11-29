@@ -120,8 +120,14 @@ class NcnnBackend:
             # [1,T,F] -> ncnn::Mat(w=F, h=T, c=1)，与 pnnx 的 NCHW 布局对应。
             # 这里 T 是动态的：短句只传真实帧数，顺便验证「不重新导出也能变长推理」。
             arr = np.ascontiguousarray(item[0], dtype=np.float32)
+            # iter_samples 给到的是 [1,T,F] 三维（数据集是 [N,1,T,F]），而 ncnn
+            # 只吃 2D 的 (T,F)。必须先把通道维压掉再构造 Mat，否则下面那句
+            # 「w/h 校正」会拿 3 维数组的 shape[1]=T 去和 mat.w=F 比，条件恒真、
+            # 把整句转置成 [F,T,1]，所有样本布局全错（实测单头掉到 33%）。
+            while arr.ndim > 2:
+                arr = arr[0]
             mat = self.ncnn.Mat(arr)
-            # 不同 ncnn Python 版本对 2D numpy 的 w/h 解释可能相反，这里校正一次
+            # 校验：ncnn::Mat(w=F, h=T, c=1)，w 是频率维、h 是时间维
             if mat.w != arr.shape[1] or mat.h != arr.shape[0]:
                 mat = self.ncnn.Mat(np.ascontiguousarray(arr.T))
             ex = self.net.create_extractor()
