@@ -70,6 +70,19 @@ def run_cmd(cmd, cwd, timeout=1800):
         return {"cmd": cmd, "returncode": -1, "stderr_tail": str(exc)}
 
 
+def fail_reason(result, label):
+    """把子进程的失败原因写进 reason 并立刻打到终端。
+
+    run_cmd 已经捕获了 stdout/stderr，但报告里「说明」列只读 reason；
+    失败时不填 reason，终端就只剩一个 [failed]，报错原文彻底丢失（踩过）。
+    """
+    raw = (result.get("stderr_tail") or result.get("stdout_tail") or "").strip()
+    line = raw.splitlines()[-1] if raw else "无输出"
+    reason = f"退出码 {result.get('returncode')}: {line}"[:300]
+    print(f"  [{label} 报错] {reason}")
+    return reason
+
+
 def copy_optional(src, dst):
     if os.path.exists(src):
         shutil.copy2(src, dst)
@@ -186,7 +199,10 @@ def run(args):
             nchw = f"[1,{c},{t},{f}]"
             result = run_cmd([pnnx, "model.pt", f"inputshape={nchw}"], out_dir)
             result["name"] = "pnnx"
-            result["status"] = "ok" if os.path.exists(ncnn_param) and os.path.exists(ncnn_bin) else "failed"
+            ok = os.path.exists(ncnn_param) and os.path.exists(ncnn_bin)
+            result["status"] = "ok" if ok else "failed"
+            if not ok:
+                result["reason"] = fail_reason(result, "pnnx")
             steps.append(result)
         else:
             steps.append({
@@ -254,7 +270,10 @@ def run(args):
                 "model_int8.param", "model_int8.bin", os.path.abspath(table),
             ], out_dir)
             result["name"] = "ncnn2int8"
-            result["status"] = "ok" if os.path.exists(int8_param) and os.path.exists(int8_bin) else "failed"
+            ok = os.path.exists(int8_param) and os.path.exists(int8_bin)
+            result["status"] = "ok" if ok else "failed"
+            if not ok:
+                result["reason"] = fail_reason(result, "ncnn2int8")
             steps.append(result)
         else:
             missing = []
@@ -316,7 +335,7 @@ def run(args):
     status_rows = []
     for step in steps:
         status_rows.append(
-            f"| {step['name']} | {step['status']} | {step.get('reason', '')} |"
+            f"| {step['name']} | {step['status']} | {str(step.get('reason', '')).replace('|', '/')} |"
         )
     budget_rows = []
     for c in checks:
@@ -354,7 +373,7 @@ def run(args):
         f"{sizes['peak_activation_elems']} 个元素（float32 "
         f"{common.human_bytes(sizes['peak_activation_f32_bytes'])}）",
         f"- 计算量：约 {sizes['macs'] / 1e6:.2f} M MACs/满窗样本"
-        f"（{config.FEATURE['max_frames']} 帧）；典型 230 帧约 "
+        f"（{config.FEATURE['max_frames']} 帧）；典型 237 帧约 "
         f"{sizes['macs_at_typical'] / 1e6:.2f} M，1.5 s 短句约 "
         f"{sizes['macs_at_short'] / 1e6:.2f} M",
         f"- 架构：{config.MODEL.get('arch')}（stem stride {config.MODEL['stem_stride']}、"
