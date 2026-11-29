@@ -85,13 +85,18 @@ def table_has_weights(table_path):
         return False
 
 
-def count_int8_tags(param_path):
-    """数 param 里带 int8_scale_term 的层，用来判断量化是否真的生效。"""
+def int8_shrink_ratio(int8_bin, fp32_bin):
+    """int8 的 bin 相对输入 bin 的体积比。权重真被量化时每权重 1 字节，
+    fp32 输入应缩到 1/4 左右、fp16 输入 1/2 左右；比值接近 1 说明没量化。"""
     try:
-        with open(param_path, "r", encoding="utf-8", errors="ignore") as f:
-            return sum(1 for line in f if "int8_scale_term" in line)
+        a = os.path.getsize(int8_bin)
+        b = os.path.getsize(fp32_bin)
     except OSError:
-        return 0
+        return 0.0, False
+    if b <= 0:
+        return 0.0, False
+    ratio = a / b
+    return ratio, ratio < 0.75
 
 
 def fail_reason(result, label):
@@ -315,7 +320,7 @@ def run(args):
             })
             
         has_w = os.path.exists(table) and table_has_weights(table)
-        if ncnn2int8 and os.path.exists(ncnn_param) and os.path.exists(ncnn_bin) and has_w:
+        if ncnn2int8 and os.path.exists(ncnn_param) and os.path.exists(ncnn_bin) and os.path.exists(table):
             result = run_cmd([
                 ncnn2int8, "model.ncnn.param", "model.ncnn.bin",
                 "model_int8.param", "model_int8.bin", os.path.abspath(table),
@@ -323,16 +328,21 @@ def run(args):
             result["name"] = "ncnn2int8"
             ok = (result.get("returncode") == 0
                   and os.path.exists(int8_param) and os.path.exists(int8_bin))
-            tags = count_int8_tags(int8_param) if os.path.exists(int8_param) else 0
-            # 文件生成 + 退出码 0 不代表量化成功：ncnn2int8 在 table 里查不到
-            # 对应层时会原地写出一份「没有 int8_scale_term」的 param，
-            # 结果就是拿 fp32 权重冒充 int8（实测 bin 大小 79,476 字节一模一样）。
-            result["status"] = "ok" if (ok and tags > 0) else "failed"
+            # 判据只能用体积：ncnn 的 param 是纯数字键值对（0=24 6=216 9=1），
+            # 里面不会出现 "int8_scale_term" 这段字面串，数它永远是 0。
+            # 权重真被量化时每权重 1 字节，bin 一定明显小于输入（fp32 1/4、fp16 1/2）。
+            ratio, shrunk = int8_shrink_ratio(int8_bin, ncnn_bin) if ok else (0.0, False)
+            notes = []
+            if not has_w:
+                notes.append("表里没有 <层名>_param_0 权重行")
+            if shrunk:
+                notes.insert(0, f"int8 bin 缩到输入的 {ratio:.0%}")
+            result["status"] = "ok" if (ok and shrunk) else "failed"
             if result["status"] == "failed":
-                result["reason"] = fail_reason(result, "ncnn2int8")
-                result["reason"] += f"；输出 param 的 int8_scale_term 计数 = {tags}"
-            else:
-                result["reason"] = f"{tags} 个层带 int8_scale_term"
+                notes.insert(0, fail_reason(result, "ncnn2int8")
+                             if result.get("returncode") not in (0, None)
+                             else f"int8 bin 占输入的 {ratio:.0%}（≥75% 说明权重没被量化）")
+            result["reason"] = "；".join(notes)
             steps.append(result)
         else:
             missing = []
@@ -340,8 +350,6 @@ def run(args):
                 missing.append("ncnn2int8")
             if not os.path.exists(table):
                 missing.append("model.table")
-            elif not has_w:
-                missing.append("model.table 里没有 <层名>_param_0 权重行")
             if not (os.path.exists(ncnn_param) and os.path.exists(ncnn_bin)):
                 missing.append("ncnn param/bin")
             steps.append({
