@@ -549,7 +549,9 @@ def build_parser():
                    help="激活 scale 分位点（默认 99.99；100=absmax，实测掉点严重）")
     p.add_argument("--calib-limit", type=int, default=0)
     p.add_argument("--pct-map", default="",
-                   help='逐层覆盖激活分位点，如 "mul_0=100"（100=absmax）；逗号分隔多层')
+                   help='逐层覆盖激活分位点，如 "convrelu_3=100"（100=absmax）；逗号分隔多层。'
+                        '只对 Convolution/ConvolutionDepthWise/InnerProduct 有效，'
+                        'BinaryOp/Pooling/Concat 走 fp32 旁路，改它们的 scale 不会改变任何结果')
     p.add_argument("--disable-esp-nn", action="store_true",
                    help="ncnn port 不支持 use_esp_nn 时使用")
     p.add_argument("--dry-run", action="store_true", help="只生成产物，不调用外部工具")
