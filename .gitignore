@@ -1,5 +1,5 @@
 # ============ 环境与中间产物 ============
-.venv/*
+.venv/
 __pycache__/
 *.pyc
 *.pyo
@@ -45,3 +45,9 @@ pip-install-*/
 /pipeline/9jmf7ln0
 /pipeline/jdznocer
 /pipeline/yx8bh4xq
+
+# ============ 例外：TTS 参考音色要入库 ============
+# 上面的 *.wav 会把 refs 一起挡掉，但 instruct2 合成必须有参考音色；
+# 这几条 wav 是几十 KB 级的一次性输入，重建不了，必须跟着仓库走。
+!tts_gen/refs/*.wav
+!tts_gen/refs/**/*.wav
