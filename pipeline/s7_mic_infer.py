@@ -1076,6 +1076,8 @@ def build_parser():
     p.add_argument("--script", default="",
                    help="按文本脚本逐句录音（每行一句），自动打标签并落盘，"
                         "用于真实域标定")
+    p.add_argument("--no-infer", action="store_true",
+                   help="只录音落盘、不加载模型也不推理（需配合 --script 使用）")
 
     # ---- 模型（与技能6 同名同义）----------------------------------------
     p.add_argument("--model-dir", default=config.S3_OUT,
@@ -1163,6 +1165,11 @@ def main(argv=None):
     if args.single:
         args.max_utterances = 1
 
+    if args.no_infer and not args.script:
+        raise SystemExit(
+            "--no-infer 只支持脚本模式：请同时用 --script 指定录制内容"
+        )
+
     args.output_blobs = [
         b.strip() for b in args.output_blobs.split(",") if b.strip()
     ]
@@ -1173,12 +1180,15 @@ def main(argv=None):
         "param": args.thr_param,
     }
 
-    backend, desc = s6_infer.load_backend(args)
-    if backend.name != "surrogate":
-        s6_infer.check_model_meta(args)
-
-    # 预热：第一次 torch 调用含算子初始化，不计入延迟统计
-    warm_ms = warmup(backend)
+    if args.no_infer:
+        backend, desc = None, "仅录音（不加载模型）"
+        warm_ms = 0.0
+    else:
+        backend, desc = s6_infer.load_backend(args)
+        if backend.name != "surrogate":
+            s6_infer.check_model_meta(args)
+        # 预热：第一次 torch 调用含算子初始化，不计入延迟统计
+        warm_ms = warmup(backend)
 
     max_sec = (
         float(config.FEATURE["max_frames"]) * float(config.FEATURE["hop_length"])
@@ -1207,20 +1217,25 @@ def main(argv=None):
 
     if not args.quiet:
         print("=" * 78)
-        print(f"技能7 麦克风实时推理 | 后端 {backend.name}")
+        print(f"技能7 麦克风{'仅录音' if args.no_infer else '实时推理'}"
+              f" | 后端 {'—' if args.no_infer else backend.name}")
         print(f"        {desc}")
         print(
             f"设备 {source.name}: {source.label} | {rate_note} | "
             f"块长 {args.block_ms:.0f} ms | 预热 {warm_ms:.1f} ms | "
             f"{gain_note}"
         )
-        print(
-            f"阈值 {thresholds['room']:.2f}/"
-            f"{thresholds['action']:.2f}/{thresholds['param']:.2f}"
-        )
-        if backend.name == "surrogate":
+        if not args.no_infer:
+            print(
+                f"阈值 {thresholds['room']:.2f}/"
+                f"{thresholds['action']:.2f}/{thresholds['param']:.2f}"
+            )
+        if backend is not None and backend.name == "surrogate":
             print("[警告] surrogate 替代模型：结果没有识别意义，仅用于链路自检")
-        if args.mode == "vad":
+        if args.no_infer:
+            print("模式 仅录音：按脚本逐句切句落盘，不推理")
+            print("每句按回车开始，说完停顿自动结束。Ctrl+C 中断。")
+        elif args.mode == "vad":
             print(
                 f"模式 VAD 切句 | 最长 {max_ms/1000.0:.2f} s | "
                 f"停顿 {args.end_silence_ms:.0f} ms 判停 | "
@@ -1231,8 +1246,9 @@ def main(argv=None):
                 f"模式 滚动窗口 | 窗口 {max_sec:.2f} s | "
                 f"每 {args.window_hop:.2f} s 推理一次"
             )
-        print("输出: 房间 / 操作 / 参数 + 指令 + 置信度（--jsonl 里带 id / code / 各头概率）")
-        print("对着麦克风说指令，Ctrl+C 结束。")
+        if not args.no_infer:
+            print("输出: 房间 / 操作 / 参数 + 指令 + 置信度（--jsonl 里带 id / code / 各头概率）")
+            print("对着麦克风说指令，Ctrl+C 结束。")
         print("=" * 78, flush=True)
 
     if args.mode == "vad":

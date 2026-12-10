@@ -81,6 +81,7 @@ def run_script_session(args, backend, desc, source, thresholds, script, max_ms):
     noise_target = args.vad_floor
     _, noise_db = measure_gain(source, seconds=0.6)
     thr = max(noise_db + 12.0, noise_target)
+    no_infer = bool(getattr(args, "no_infer", False))
 
     log = open(args.jsonl, "a", encoding="utf-8", newline="\n") if args.jsonl else None
     count = ok = rejected = failed = 0
@@ -106,6 +107,22 @@ def run_script_session(args, backend, desc, source, thresholds, script, max_ms):
                 continue
 
             audio = normalize_utterance(audio, args.normalize_peak)
+
+            if no_infer:
+                count += 1
+                res = {"reason": "no_infer", "audio": f"script:{i}"}
+                if out_dir:
+                    dump_utterance(out_dir, audio, source.sr, res, i, label)
+                print(f"  [仅录音] 已保存第 {i} 句「{label}」", flush=True)
+                if log:
+                    log.write(json.dumps(
+                        {"index": i, "audio": f"script:{i}",
+                         "label": label, "reason": "no_infer"},
+                        ensure_ascii=False,
+                    ) + "\n")
+                    log.flush()
+                continue
+
             t0 = _t.perf_counter()
             try:
                 res = infer_utterance(backend, audio, source.sr, thresholds, args.topk)
@@ -139,7 +156,10 @@ def run_script_session(args, backend, desc, source, thresholds, script, max_ms):
         if log:
             log.close()
 
-    if confs:
+    if no_infer:
+        print("-" * 78)
+        print(f"本次仅录音：{count} 句已保存到 {out_dir}")
+    elif confs:
         print("-" * 78)
         print(f"本次: 结果 {count} 句 | 可执行 {ok} | 拒绝 {rejected} | 失败 {failed}")
         print(f"置信度: 平均 {sum(confs) / len(confs):.3f} | 最高 {max(confs):.3f} "
