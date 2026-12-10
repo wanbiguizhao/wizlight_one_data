@@ -15,20 +15,26 @@ def capture_once(source, threshold_db, max_sec=4.0, end_silence_ms=700.0,
     import numpy as _np
     from s7_mic_infer import db_fs
 
-    block_sec = 0.1
+    block_size = int(getattr(source, "block", 0) or 0)
+    block_sec = (block_size / float(source.sr)) if block_size > 0 else 0.1
     pre = collections.deque(maxlen=max(1, int(round(pre_roll_ms / 1000.0 / block_sec))))
-    # 清掉等待期间积压的块（最多 10 块，避免把刚说出口的内容一起丢掉）
-    for _ in range(10):
+
+    # 按回车之前麦克风一直在采集，队列里积压的是上一句的尾巴和环境音。
+    # 必须清空整个积压（只保留最后 pre_roll 长度的块当预卷），否则积压块会
+    # 被瞬间连续读出：既可能把上一句当成这一句的起点，也会让「块数 × 块长」
+    # 在毫秒内就凑够静音时长，表现为一按回车就结束。
+    for _ in range(100):
         try:
-            source.read(timeout=0.01)
+            pre.append(source.read(timeout=0.01))
         except _q.Empty:
             break
 
     seg = []
-    sil = 0
     started = False
     t_wait = _t.monotonic()
     t_speech = None
+    t_last_voice = None
+    last_voice = -1
 
     while True:
         try:
@@ -36,6 +42,8 @@ def capture_once(source, threshold_db, max_sec=4.0, end_silence_ms=700.0,
         except _q.Empty:
             if not started and _t.monotonic() - t_wait > start_timeout_sec:
                 return _np.zeros(0, dtype=_np.float32)
+            if started and _t.monotonic() - t_last_voice >= end_silence_ms / 1000.0:
+                break
             continue
 
         db = db_fs(block)
@@ -45,25 +53,26 @@ def capture_once(source, threshold_db, max_sec=4.0, end_silence_ms=700.0,
                 started = True
                 seg = list(pre)
                 t_speech = _t.monotonic()
-                sil = 0
+                t_last_voice = t_speech
+                last_voice = len(seg) - 1
             elif _t.monotonic() - t_wait > start_timeout_sec:
                 return _np.zeros(0, dtype=_np.float32)
             continue
 
         seg.append(block)
         if db > threshold_db:
-            sil = 0
-        else:
-            sil += 1
-        if sil * block_sec * 1000.0 >= end_silence_ms:
+            t_last_voice = _t.monotonic()
+            last_voice = len(seg) - 1
+        # 判停用真实经过的时间，而不是「静音块数 × 名义块长」：
+        # 队列有积压时块会被瞬间读空，按块数会误判成已经静音很久。
+        if _t.monotonic() - t_last_voice >= end_silence_ms / 1000.0:
             break
         if _t.monotonic() - t_speech > max_sec:
             break
 
-    keep = len(seg) - sil if sil > 0 else len(seg)
-    if keep <= 0:
+    if last_voice < 0:
         return _np.zeros(0, dtype=_np.float32)
-    x = _np.concatenate(seg[:keep]).astype(_np.float32, copy=False)
+    x = _np.concatenate(seg[:last_voice + 1]).astype(_np.float32, copy=False)
     return x - float(x.mean())
 
 
