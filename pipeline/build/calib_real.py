@@ -184,7 +184,7 @@ def main():
 
     print("\n阈值扫描（三头同阈值 t）")
     print("     t   接受   接受中正确   接受正确率")
-    best = None
+    rows = []
     for t in np.arange(0.25, 0.651, 0.01):
         accepted = correct = 0
         for it in items:
@@ -196,20 +196,28 @@ def main():
             correct += int(all(it["probs"][h].argmax() == it["gt"][h] for h in range(3)))
         if accepted == 0:
             continue
-        prec = correct / accepted
-        if best is None or (prec >= 0.95 and accepted > best["accepted"]):
-            best = {"t": round(float(t), 2), "accepted": accepted,
-                    "correct": correct, "precision": prec}
+        rows.append({"t": float(t), "accepted": accepted,
+                     "correct": correct, "precision": correct / accepted})
         if abs(float(t) * 100 - round(float(t) * 100)) < 1e-9 and (
                 abs(float(t) * 20 - round(float(t) * 20)) < 1e-9
                 or abs(float(t) - 0.55) < 0.005):
-            print(f"  {t:.2f}  {accepted:4d}  {correct:8d}  {prec:10.3f}")
+            print(f"  {t:.2f}  {accepted:4d}  {correct:8d}  {correct / accepted:10.3f}")
 
-    if best:
+    # 选点规则：精度优先，同精度取接受数最多，且至少接受半数样本。
+    # 老实现是「precision>=0.95 里接受最多」，一旦没有阈值能到 0.95 就退化成
+    # 第一个 t（0.25），等于建议把 OOD 和错误全放进来，会误导现场配置。
+    floor = max(0.5, 0.6 * n)
+    safe = [r for r in rows if r["accepted"] >= floor]
+    pool = safe or rows
+    if pool:
+        best = max(pool, key=lambda r: (round(r["precision"], 3), r["accepted"]))
         print(f"\n建议阈值 {best['t']:.2f}：接受 {best['accepted']}/{n}，"
               f"接受中正确 {best['correct']}（正确率 {best['precision']:.3f}）")
-    else:
-        print("\n没有接受正确率 >= 0.95 的阈值：模型判别力不够，需域适配训练")
+        best_prec = max(r["precision"] for r in rows)
+        if best_prec >= 0.999 and best["precision"] < 0.999:
+            head = next(r for r in rows if r["precision"] >= 0.999)
+            print(f"  若要 100% 精度，需把阈值提到 {head['t']:.2f}，"
+                  f"代价是只接受 {head['accepted']}/{n} 条")
     return 0
 
 
