@@ -127,18 +127,19 @@ def fbank(wav, cfg=None):
 
 
 def cmvn_mode(cfg=None):
-    """归一化粒度：band（逐 Mel 维，默认）或 global（全体共享标量）。"""
+    """归一化粒度：global（全体共享标量，默认）或 band（逐 Mel 维）。"""
     cfg = cfg or config.FEATURE
     return str(cfg.get("cmvn", "global")).lower()
 
 
 def cmvn_stats(feat, cfg=None):
-    """返回整句 CMVN 的 (mean, std)：band 模式是 [F] 向量，global 模式是标量。
+    """返回整句 CMVN 的 (mean, std)：global 模式是标量，band 模式是 [F] 向量。
 
-    为什么默认逐频带：真实麦克风相对合成音频有一条固定的频谱倾斜
-    （实测 100~200 Hz 高 8~11 dB、700~1900 Hz 低 6~7 dB，2.5~2.9 kHz 还有凸起），
-    global CMVN 只能减掉一个标量，抹不平这条曲线；逐带归一化等于把信道频率
-    响应当成乘性噪声除掉，同一句话在两个域里剩下的都是「相对谱形」。
+    为什么默认 global：band 模式把每个 Mel 维在时间上减到 0，等于抹掉
+    「跨频带电平差」——也就是频谱包络/共振峰，而 MODEL["pool"]="mean_energy"
+    的均值分支正是靠这部分信息分类。实测 band 让合成 test 三头联合
+    0.920 -> 0.667（真实域同样塌），所以 band 只保留作对照实验，不要作为默认。
+    真正要治的信道频谱倾斜，应该用固定的信道补偿向量，而不是逐句逐带减均值。
     """
     cfg = cfg or config.FEATURE
     feat = np.asarray(feat, dtype=np.float32)
@@ -313,10 +314,10 @@ def export_c_tables(path, cfg=None):
  * 长度语义：VC_FBANK_MAX_FRAMES 是窗口上限，不是每句必须凑满的帧数。
  *   推理时只算有效帧（vc_model_infer 的 frames 参数），短句不补帧；
  *   需要补帧时（训练 batch 对齐）补的是归一化之后的静音值
- *   band 模式（VC_FBANK_CMVN_BAND=1，当前默认）：
+ *   band 模式（VC_FBANK_CMVN_BAND=1，仅对照实验，默认关闭）：
  *     mean[i]/std[i] 是第 i 个 Mel 维在整句上的均值/标准差（40 维向量），
  *     s[i] = (log(VC_FBANK_LOG_EPS) - mean[i]) / (std[i] + VC_FBANK_CMVN_EPS)
- *   global 模式（=0）：mean/std 是整句所有帧、所有 Mel 维共享的标量。
+ *   global 模式（=0，当前默认）：mean/std 是整句所有帧、所有 Mel 维共享的标量。
  *   都不是 0 —— 0 在 CMVN 域等于“本句平均能量帧”，语义是错的。
  */
 #ifndef VC_FBANK_TABLES_H
@@ -334,7 +335,7 @@ def export_c_tables(path, cfg=None):
 #define VC_FBANK_PREEMPH       {float(cfg['preemphasis']):.9f}f
 #define VC_FBANK_LOG_EPS       {float(cfg['log_eps']):.9e}f
 #define VC_FBANK_CMVN_EPS      {float(cfg['cmvn_eps']):.9e}f
-/* 1 = 逐 Mel 维归一化（band，当前默认）；0 = 全体共享标量（global） */
+/* 1 = 逐 Mel 维归一化（band，仅对照实验）；0 = 全体共享标量（global，当前默认） */
 #define VC_FBANK_CMVN_BAND     {1 if cmvn_mode(cfg) == 'band' else 0}
 
 /* Hamming 窗：w[n] = 0.54 - 0.46*cos(2*pi*n/(N-1)) */

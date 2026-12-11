@@ -69,10 +69,11 @@ FEATURE = {
     "length_mode": "bucketed",
     "length_bucket": 32,        # 桶粒度（帧）= 0.32 s；1 表示不取整（等价纯变长）
     "norm": "utterance_cmvn",
-    # 归一化粒度：band = 逐 Mel 维求均值/标准差（默认），直接把真实麦克风的
-    # 频谱倾斜（低频 +10 dB、700~1900 Hz -7 dB）当成乘性信道除掉；
-    # global = 整句所有帧/所有维共享一个标量（旧行为，保留兼容）。
-    "cmvn": "band",
+    # 归一化粒度：global = 整句所有帧/所有维共享一个标量（默认，实测最好）。
+    # band = 逐 Mel 维求均值/标准差，会把「跨频带电平差」（频谱包络/共振峰）整条抹平，
+    # 而 MODEL["pool"]="mean_energy" 的均值分支正是靠这个信息，实测合成 test
+    # 0.920 -> 0.667，真实域同样塌，结论：不要用 band，代码保留仅供对照实验。
+    "cmvn": "global",
     "power_scale": "1/n_fft",   # |X|^2 / n_fft
 }
 
