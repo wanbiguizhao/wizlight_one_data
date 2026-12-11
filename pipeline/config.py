@@ -168,10 +168,13 @@ MODEL = {
     "block_strides": ((2, 2), (2, 2), (2, 1)),
     "embed_dim": 128,
     "dropout": 0.1,
-    # mean_energy = 全局均值 + 全局二阶矩（std² 的线性化写法，int8 全支持，默认）
+    # mean_energy = 全局均值 + 全局二阶矩（std² 的线性化写法，int8 全支持）
+    # mean_energy_max = 再加一路时间维最大值：慢速/小声时动作词靠清辅音瞬态区分，
+    #                   mean 池化会把短瞬态稀释掉（实测 spd_slow 房间 0.97 / 操作 0.71），
+    #                   全局 max 是 ncnn 已有算子，参数量只多 c4*embed_dim
     # mean_std    = 均值 + 标准差（有 sqrt/clamp，int8 会退回 fp32 子图，仅对拍用）
     # mean        = 只拼全局均值（v1 行为，丢能量离散度）
-    "pool": "mean_energy",
+    "pool": "mean_energy_max",
     "loss_weights": (1.0, 1.0, 1.0),   # room / action / param
     "label_smoothing": 0.05,
 }

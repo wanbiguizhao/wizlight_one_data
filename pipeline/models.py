@@ -35,7 +35,12 @@ except Exception:       # pragma: no cover - 取决于运行环境
 def pool_dim(cfg=None):
     cfg = cfg or config.MODEL
     c4 = cfg["channels"][-1]
-    return c4 * (1 if cfg.get("pool") == "mean" else 2)
+    mode = cfg.get("pool", "mean_energy")
+    if mode == "mean":
+        return c4
+    if mode == "mean_energy_max":
+        return c4 * 3
+    return c4 * 2
 
 
 def estimate_parameters(num_classes=None, cfg=None):
@@ -138,9 +143,13 @@ if TORCH_AVAILABLE:
             energy = F.adaptive_avg_pool2d(h * h, 1).flatten(1)
             if self.pool_mode == "mean_energy":
                 return torch.cat([mean, energy], dim=1)
+            if self.pool_mode == "mean_energy_max":
+                # 第三路取时间维最大值：保留最响的瞬态（清辅音/塞音），
+                # 补偿 mean 池化在慢速语音里对短瞬态的稀释；全局 max 是 ncnn 已有算子。
+                peak = F.adaptive_max_pool2d(h, 1).flatten(1)
+                return torch.cat([mean, energy, peak], dim=1)
             var = (energy - mean * mean).clamp_min(1e-6)
             return torch.cat([mean, torch.sqrt(var)], dim=1)
-
         def forward(self, x):
             h = self.blocks(self.stem(x))
             feat = self.embed(self.dropout(self.pool_features(h)))
