@@ -479,6 +479,8 @@ def run(args):
     # ---------- 逐条提特征，直接写 .npy 的 memmap ----------
     shape = config.input_shape()
     max_frames = int(config.FEATURE["max_frames"])
+    band_cmvn = str(config.FEATURE.get("cmvn", "global")).lower() == "band"
+    n_mels = int(config.FEATURE["n_mels"])
     arrays = {}
     ys = {}
     lengths = {}
@@ -492,7 +494,8 @@ def run(args):
             x_path, mode="w+", dtype=np.float32, shape=(n,) + shape)
         y = np.empty((n, 3), dtype=np.int64)
         lens = np.empty(n, dtype=np.int32)
-        pad_values = np.empty(n, dtype=np.float32)
+        pad_values = (np.empty((n, n_mels), dtype=np.float32) if band_cmvn
+                      else np.empty(n, dtype=np.float32))
         n_trunc = 0
         for i, it in enumerate(items):
             try:
@@ -630,6 +633,9 @@ def run(args):
         "lengths": {
             "files": {s: f"{s}_len.npy" for s in ("train", "val", "test")},
             "pad_files": {s: f"{s}_pad.npy" for s in ("train", "val", "test")},
+            # band CMVN 下每个 Mel 维的静音值不同，pad 是 [N, n_mels]；global 下是 [N]
+            "pad_mode": config.FEATURE.get("cmvn", "global"),
+            "pad_shape": f"N x {n_mels}" if band_cmvn else "N",
             "max_frames": int(config.FEATURE["max_frames"]),
             "truncated": {s: int(truncated[s]) for s in ("train", "val", "test")},
             "percentiles_frames": {

@@ -82,12 +82,11 @@ def spectral_stats(x, mask):
 def feat_stats(x):
     f = features.fbank(x, CFG)
     mean, std = float(f.mean()), float(f.std())
-    normed = features.utterance_cmvn(f, CFG)
-    snv = features.silence_norm_value(CFG, mean=mean, std=std)
+    normed, snv = features.cmvn_normalize(f, CFG)
     # 数字静音帧：整帧 40 维都贴着静音值。TTS 的干净空隙贴得住；
-    # 真实麦克风的底噪贴不住，这正是 utterance_cmvn 整体漂移的源头。
+    # 真实麦克风的底噪贴不住，这正是 CMVN 整体漂移的源头。
     sil = float(np.mean(np.max(np.abs(normed - snv), axis=1) < 0.1))
-    return dict(raw_mean=mean, raw_std=std, snv=snv, min_mel=float(f.min()),
+    return dict(raw_mean=mean, raw_std=std, snv=float(np.mean(snv)), min_mel=float(f.min()),
                 sil_ratio=sil, n_frames=int(f.shape[0]),
                 bucket=int(features.bucket_frames(min(int(f.shape[0]), int(CFG["max_frames"])), CFG)),
                 pdm=normed.mean(axis=0))

@@ -115,7 +115,7 @@ class NpyDataset:
         y = np.array(self.y[j], dtype=np.int64)
         return (
             self._torch.from_numpy(x),
-            float(self.pads[j]),
+            np.asarray(self.pads[j], dtype=np.float32),
             self._torch.from_numpy(y),
         )
 
@@ -140,7 +140,10 @@ def pad_collate(batch, jitter=False, max_frames=None, bucket=None):
             target = int(max_t) + int(bucket) * int(np.random.randint(0, steps + 1))
     out = torch.empty(len(xs), xs[0].shape[0], target, xs[0].shape[-1], dtype=torch.float32)
     for i, (x, pad_value, _) in enumerate(batch):
-        out[i].fill_(float(pad_value))
+        # pad_value 是标量（global CMVN）或 [F] 向量（band CMVN），
+        # 统一摊成 (1,1,F) 后广播，句尾每个 Mel 维填自己的静音值。
+        pad = np.asarray(pad_value, dtype=np.float32).reshape(1, 1, -1)
+        out[i].copy_(torch.from_numpy(np.ascontiguousarray(pad)).expand_as(out[i]))
         out[i, :, :x.shape[1], :] = x
     return out, torch.stack(ys)
 

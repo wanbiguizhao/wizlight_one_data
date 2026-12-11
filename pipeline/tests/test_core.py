@@ -215,11 +215,13 @@ class TestFeatures(unittest.TestCase):
         fixed, n_valid, pad_value = features.extract_fixed_with_len(wav)
         self.assertEqual(n_valid, n)
         self.assertEqual(fixed.shape, (cfg["max_frames"], cfg["n_mels"]))
-        np.testing.assert_allclose(fixed[n:], pad_value, rtol=1e-6)
-        self.assertLess(pad_value, 0.0)             # 静音低于句子均值 -> 负值
+        np.testing.assert_allclose(
+            fixed[n:], np.broadcast_to(np.asarray(pad_value, dtype=np.float32), fixed[n:].shape),
+            rtol=1e-6)
+        self.assertLess(float(np.mean(pad_value)), 0.0)   # 静音低于句子均值 -> 负值
 
         # 等价性：把静音帧的原始 log-mel 一起做 CMVN，结果应与落盘特征一致
-        mean, std = float(raw.mean()), float(raw.std())
+        mean, std = features.cmvn_stats(raw, cfg)
         padded_raw = np.vstack([
             raw,
             np.full((cfg["max_frames"] - n, raw.shape[1]),
@@ -227,6 +229,46 @@ class TestFeatures(unittest.TestCase):
         ])
         expected = (padded_raw - mean) / (std + cfg["cmvn_eps"])
         np.testing.assert_allclose(fixed, expected, rtol=1e-5, atol=1e-5)
+
+    def test_band_cmvn_is_per_mel(self):
+        """band 模式：逐 Mel 维归一化，静音填充值是 [n_mels] 向量。"""
+        import math
+
+        cfg = dict(config.FEATURE)
+        cfg["cmvn"] = "band"
+        self.assertEqual(features.cmvn_mode(cfg), "band")
+
+        wav = audio_io.synth_speech("把客厅的灯调亮", seed=7)
+        raw = features.fbank(wav, cfg)
+        normed, pad = features.cmvn_normalize(raw, cfg)
+        pad = np.asarray(pad)
+
+        self.assertEqual(normed.shape, raw.shape)
+        self.assertEqual(pad.shape, (cfg["n_mels"],))
+        np.testing.assert_allclose(normed.mean(axis=0), 0.0, atol=1e-5)
+        np.testing.assert_allclose(normed.std(axis=0), 1.0, atol=1e-3)
+        # 各频带的静音值必须互不相同，否则等于退化成 global
+        self.assertGreater(float(np.std(pad)), 1e-3)
+
+        mean, std = features.cmvn_stats(raw, cfg)
+        expected_pad = (math.log(cfg["log_eps"]) - mean) / (std + cfg["cmvn_eps"])
+        np.testing.assert_allclose(pad, expected_pad, rtol=1e-6)
+
+        # 向量填充：每行都等于 pad 向量
+        padded = features.pad_to(normed[:10], 20, cfg, pad_value=pad)
+        self.assertEqual(padded.shape, (20, cfg["n_mels"]))
+        np.testing.assert_allclose(padded[10:], np.tile(pad, (10, 1)), rtol=1e-6)
+
+    def test_global_cmvn_still_supported(self):
+        """global 模式保留兼容：静音填充值是标量。"""
+        cfg = dict(config.FEATURE)
+        cfg["cmvn"] = "global"
+        wav = audio_io.synth_speech("开灯", seed=11)
+        raw = features.fbank(wav, cfg)
+        normed, pad = features.cmvn_normalize(raw, cfg)
+        self.assertEqual(normed.shape, raw.shape)
+        self.assertEqual(np.ndim(pad), 0)
+        self.assertLess(abs(float(normed.mean())), 1e-5)
 
     def test_variable_length_input(self):
         """推理入口按桶对齐：T = bucket(有效帧数)，补齐段是静音值。"""
@@ -239,7 +281,10 @@ class TestFeatures(unittest.TestCase):
         self.assertGreaterEqual(adaptive.shape[0], n_valid)
         np.testing.assert_allclose(adaptive[:n_valid], fixed[:n_valid], rtol=1e-6)
         if adaptive.shape[0] > n_valid:
-            np.testing.assert_allclose(adaptive[n_valid:], pad_value, rtol=1e-6)
+            np.testing.assert_allclose(
+                adaptive[n_valid:],
+                np.broadcast_to(np.asarray(pad_value, dtype=np.float32), adaptive[n_valid:].shape),
+                rtol=1e-6)
 
     def test_bucket_alignment(self):
         cfg = config.FEATURE

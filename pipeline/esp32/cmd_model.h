@@ -41,7 +41,10 @@ void vc_model_release(void);
 
 /* 输入 fbank：[frames, VC_INPUT_F] 的 float 特征，已完成整句 CMVN。
  * frames 必须是 VC_INPUT_BUCKET（默认 32）的整数倍：前端把有效帧数向上取整到桶，
- * 多出来的部分填归一化静音值 s = (log(1e-10)-mean)/(std+1e-5)，**不要填 0**。
+ * 多出来的部分填归一化静音值，**不要填 0**。
+ * 静音值口径见 fbank_tables.h：VC_FBANK_CMVN_BAND=1 时逐 Mel 维归一化，
+ * 每个频带填自己的 s[i] = (log(1e-10)-mean[i])/(std[i]+1e-5)；
+ * =0 时退回标量 s = (log(1e-10)-mean)/(std+1e-5)。
  * 为什么按桶：池化（mean+energy）对时间长度敏感，训练/PC 验证/端侧必须喂同一个 T，
  * 否则同一句话会落到两套池化特征上（实测掉 9 个百分点）。
  * 本函数按 frames 动态构造 ncnn::Mat，不补零，算力随时长线性变化；

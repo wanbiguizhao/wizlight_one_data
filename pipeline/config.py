@@ -69,6 +69,10 @@ FEATURE = {
     "length_mode": "bucketed",
     "length_bucket": 32,        # 桶粒度（帧）= 0.32 s；1 表示不取整（等价纯变长）
     "norm": "utterance_cmvn",
+    # 归一化粒度：band = 逐 Mel 维求均值/标准差（默认），直接把真实麦克风的
+    # 频谱倾斜（低频 +10 dB、700~1900 Hz -7 dB）当成乘性信道除掉；
+    # global = 整句所有帧/所有维共享一个标量（旧行为，保留兼容）。
+    "cmvn": "band",
     "power_scale": "1/n_fft",   # |X|^2 / n_fft
 }
 

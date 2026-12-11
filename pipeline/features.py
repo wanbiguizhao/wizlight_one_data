@@ -126,13 +126,45 @@ def fbank(wav, cfg=None):
     return np.log(np.maximum(mel, cfg["log_eps"])).astype(np.float32)
 
 
-def utterance_cmvn(feat, cfg=None):
-    """整句 CMVN：所有有效帧、所有 Mel 维共享一组均值/标准差。"""
+def cmvn_mode(cfg=None):
+    """归一化粒度：band（逐 Mel 维，默认）或 global（全体共享标量）。"""
+    cfg = cfg or config.FEATURE
+    return str(cfg.get("cmvn", "global")).lower()
+
+
+def cmvn_stats(feat, cfg=None):
+    """返回整句 CMVN 的 (mean, std)：band 模式是 [F] 向量，global 模式是标量。
+
+    为什么默认逐频带：真实麦克风相对合成音频有一条固定的频谱倾斜
+    （实测 100~200 Hz 高 8~11 dB、700~1900 Hz 低 6~7 dB，2.5~2.9 kHz 还有凸起），
+    global CMVN 只能减掉一个标量，抹不平这条曲线；逐带归一化等于把信道频率
+    响应当成乘性噪声除掉，同一句话在两个域里剩下的都是「相对谱形」。
+    """
     cfg = cfg or config.FEATURE
     feat = np.asarray(feat, dtype=np.float32)
-    mean = float(feat.mean())
-    std = float(feat.std())
-    return ((feat - mean) / (std + cfg["cmvn_eps"])).astype(np.float32)
+    if cmvn_mode(cfg) == "band":
+        return feat.mean(axis=0), feat.std(axis=0)
+    return np.float32(feat.mean()), np.float32(feat.std())
+
+
+def cmvn_normalize(feat, cfg=None):
+    """log-Mel -> (归一化特征, 该句的静音填充值)。
+
+    填充值在 band 模式下是 [F] 向量（每个 Mel 维的静音取值不同），
+    global 模式下是标量；两者都满足「先补静音帧、再做 CMVN」的等价性。
+    """
+    cfg = cfg or config.FEATURE
+    feat = np.asarray(feat, dtype=np.float32)
+    mean, std = cmvn_stats(feat, cfg)
+    scale = std + np.float32(cfg["cmvn_eps"])
+    normed = ((feat - mean) / scale).astype(np.float32)
+    pad = (np.float32(math.log(float(cfg["log_eps"]))) - mean) / scale
+    return normed, pad
+
+
+def utterance_cmvn(feat, cfg=None):
+    """整句 CMVN（粒度见 cfg["cmvn"]），只返回归一化后的特征。"""
+    return cmvn_normalize(feat, cfg)[0]
 
 
 def silence_norm_value(cfg=None, mean=0.0, std=1.0):
@@ -141,13 +173,22 @@ def silence_norm_value(cfg=None, mean=0.0, std=1.0):
     为什么不用 0：CMVN 之后 0 代表「本句平均能量帧」，是实打实的声音，
     补 0 等于往句尾塞了一段均值能量的噪声；补静音值才和「先补静音再做 CMVN」
     严格等价，模型学到的句尾语义也才是「没声音了」。
+    mean/std 传向量（band 模式）时返回同形状的向量。
     """
     cfg = cfg or config.FEATURE
-    return float((math.log(float(cfg["log_eps"])) - mean) / (std + float(cfg["cmvn_eps"])))
+    value = (np.float32(math.log(float(cfg["log_eps"]))) - np.asarray(mean, dtype=np.float32)) / (
+        np.asarray(std, dtype=np.float32) + np.float32(cfg["cmvn_eps"]))
+    if value.ndim == 0:
+        return float(value)
+    return value.astype(np.float32)
 
 
 def pad_to(feat, max_frames=None, cfg=None, pad_value=0.0):
-    """截断或补齐到固定帧数；pad_value 默认 0 仅为兼容老调用。"""
+    """截断或补齐到固定帧数。
+
+    pad_value 可以是标量（global 模式）或 [F] 向量（band 模式）；
+    默认 0 仅为兼容老调用。
+    """
     cfg = cfg or config.FEATURE
     max_frames = int(max_frames or cfg["max_frames"])
     feat = np.asarray(feat, dtype=np.float32)
@@ -156,8 +197,15 @@ def pad_to(feat, max_frames=None, cfg=None, pad_value=0.0):
         return feat
     if t > max_frames:
         return feat[:max_frames]
-    pad = np.full((max_frames - t, feat.shape[1]), float(pad_value), dtype=np.float32)
-    return np.vstack([feat, pad])
+    pad = np.asarray(pad_value, dtype=np.float32)
+    n_pad = max_frames - t
+    if pad.ndim == 0:
+        rows = np.full((n_pad, feat.shape[1]), float(pad), dtype=np.float32)
+    else:
+        if pad.size != feat.shape[1]:
+            raise ValueError(f"pad_value 维度 {pad.size} 与特征维 {feat.shape[1]} 不一致")
+        rows = np.tile(pad.reshape(1, -1), (n_pad, 1)).astype(np.float32)
+    return np.vstack([feat, rows])
 
 
 def bucket_frames(frames, cfg=None):
@@ -180,11 +228,8 @@ def bucket_frames(frames, cfg=None):
 def _extract_normed(wav, cfg):
     """内部实现：返回 (归一化特征, 有效帧数, 该句的静音填充值)。"""
     feat = fbank(wav, cfg)
-    n_frames = int(feat.shape[0])
-    mean = float(feat.mean())
-    std = float(feat.std())
-    normed = ((feat - mean) / (std + float(cfg["cmvn_eps"]))).astype(np.float32)
-    return normed, n_frames, silence_norm_value(cfg, mean, std)
+    normed, pad_value = cmvn_normalize(feat, cfg)
+    return normed, int(feat.shape[0]), pad_value
 
 
 def extract(wav, cfg=None):
@@ -268,8 +313,11 @@ def export_c_tables(path, cfg=None):
  * 长度语义：VC_FBANK_MAX_FRAMES 是窗口上限，不是每句必须凑满的帧数。
  *   推理时只算有效帧（vc_model_infer 的 frames 参数），短句不补帧；
  *   需要补帧时（训练 batch 对齐）补的是归一化之后的静音值
- *   s = (log(VC_FBANK_LOG_EPS) - mean) / (std + VC_FBANK_CMVN_EPS)，
- *   不是 0 —— 0 在 CMVN 域等于“本句平均能量帧”，语义是错的。
+ *   band 模式（VC_FBANK_CMVN_BAND=1，当前默认）：
+ *     mean[i]/std[i] 是第 i 个 Mel 维在整句上的均值/标准差（40 维向量），
+ *     s[i] = (log(VC_FBANK_LOG_EPS) - mean[i]) / (std[i] + VC_FBANK_CMVN_EPS)
+ *   global 模式（=0）：mean/std 是整句所有帧、所有 Mel 维共享的标量。
+ *   都不是 0 —— 0 在 CMVN 域等于“本句平均能量帧”，语义是错的。
  */
 #ifndef VC_FBANK_TABLES_H
 #define VC_FBANK_TABLES_H
@@ -286,6 +334,8 @@ def export_c_tables(path, cfg=None):
 #define VC_FBANK_PREEMPH       {float(cfg['preemphasis']):.9f}f
 #define VC_FBANK_LOG_EPS       {float(cfg['log_eps']):.9e}f
 #define VC_FBANK_CMVN_EPS      {float(cfg['cmvn_eps']):.9e}f
+/* 1 = 逐 Mel 维归一化（band，当前默认）；0 = 全体共享标量（global） */
+#define VC_FBANK_CMVN_BAND     {1 if cmvn_mode(cfg) == 'band' else 0}
 
 /* Hamming 窗：w[n] = 0.54 - 0.46*cos(2*pi*n/(N-1)) */
 {fmt_float_array('vc_fbank_window', win)}

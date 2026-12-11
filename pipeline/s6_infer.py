@@ -608,6 +608,11 @@ def check_model_meta(args):
         old, new = float(feat[key]), float(config.FEATURE[key])
         if abs(old - new) > max(1e-12, 1e-6 * max(abs(old), abs(new))):
             diffs.append(f"{key}: 训练={old} 当前={new}")
+    for key in ("norm", "cmvn", "pad_mode", "length_mode"):
+        if key not in feat:
+            continue
+        if str(feat[key]) != str(config.FEATURE.get(key)):
+            diffs.append(f"{key}: 训练={feat[key]} 当前={config.FEATURE.get(key)}")
     shape = meta.get("input_shape")
     if shape and list(shape) != list(config.input_shape()):
         diffs.append(f"input_shape: 训练={shape} 当前={list(config.input_shape())}")

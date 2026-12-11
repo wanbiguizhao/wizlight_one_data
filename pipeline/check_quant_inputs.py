@@ -86,7 +86,7 @@ def check_feature_contract(meta):
         return
     critical = ("sample_rate", "win_length", "hop_length", "n_fft", "n_mels",
                 "fmin", "fmax", "preemphasis", "window", "log_eps",
-                "cmvn_eps", "max_frames", "pad_mode", "norm", "length_mode",
+                "cmvn_eps", "max_frames", "pad_mode", "norm", "cmvn", "length_mode",
                 "length_bucket")
     diffs = []
     for k in critical:

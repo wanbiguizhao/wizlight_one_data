@@ -226,7 +226,8 @@ python pipeline/s1b_import_ttsgen.py \
 - `train_x.npy` / `val_x.npy` / `test_x.npy`：`float32 [N, 1, max_frames, 40]`（默认 390 帧上限 = 3.9 s），
   句尾补的是**归一化之后的静音值**（不是 0）；
 - `train_len.npy` / ...：`int32 [N]`，每条的真实有效帧数（训练裁剪、端侧推理都按它算）；
-- `train_pad.npy` / ...：`float32 [N]`，每条自己的静音填充值，训练 batch 补齐时用；
+- `train_pad.npy` / ...：`float32 [N]`（global CMVN）或 `float32 [N, 40]`（band CMVN，默认），
+  每条自己的静音填充值，训练 batch 补齐时用；
 - `train_y.npy` / ...：`int64 [N, 3]`，列顺序 room / action / param；
 - `calib_x.npy`：`float32 [K, 1, max_frames, 40]`，K 默认 300；
 - `*_samples.csv`：与 npy 行序一一对应，含 `audio_path`/`text`/`is_negative`；
@@ -310,7 +311,7 @@ FFT bin 边界写成 `fbank_tables.h`，C 侧直接 include。Python 与 C 必�
 | 功率谱 | `|X|² / 512` |
 | Mel | 40 维，fmin=20 Hz，fmax=7600 Hz，三角滤波器定义在 bin 域 |
 | log | `ln(max(x, 1e-10))` |
-| 归一化 | 整句 CMVN，`(x-mean)/(std+1e-5)`，有效帧统计 |
+| 归一化 | 整句 CMVN，`(x-mean)/(std+1e-5)`，有效帧统计；`cmvn="band"`（默认）逐 Mel 维求 mean/std，`global` 共用一个标量 |
 | 长度 | `max_frames`（390 帧 = 3.9 s）只是**窗口上限**；实际 T 按 32 帧粒度向上取整到桶（`length_bucket`），补静音值 |
 
 `s2_dataset/ref/` 会放一条参考 wav + Python 特征，先对齐 C 前端再谈模型精度。
@@ -555,7 +556,8 @@ python pipeline/s4_verify_pc.py --fixed-length --exclude-truncated --out pipelin
 | stem `stride=(2,2)` 提前下采样 | `config.MODEL["stem_stride"]` / `models.py` | 峰值激活 422,400 → 79,200 元素（同 330 帧口径） |
 | 通道瘦身 24/48/64/96，块 stride (2,2)/(2,2)/(2,1) | `config.MODEL` | 参数 42,354 → 39,570；MAC 19.74M（330 帧）→ 3.91M（390 帧） |
 | 全局 mean+energy 池化 | `models.MultiCmdModel.pool_features` | 保留能量离散度；只用 mul+全局池化，int8 全支持 |
-| 句尾补静音值（不再补 0） | `features.silence_norm_value` / `s2` / `s3.pad_collate` | 与「先补静音再 CMVN」严格等价 |
+| 句尾补静音值（不再补 0） | `features.cmvn_normalize` / `s2` / `s3.pad_collate` | 与「先补静音再 CMVN」严格等价 |
+| 逐频带 CMVN（band） | `FEATURE["cmvn"]="band"`、`features.cmvn_stats` | 除掉真实麦克风的频谱倾斜（global 只能减一个标量），补帧值随之变成 40 维向量 |
 | 变长训练/推理（按桶对齐） | `FEATURE["length_bucket"]`、`features.bucket_frames`、`s3.BucketBatchSampler`、`s4.build_inputs`、`s6/s7` 走 `extract_input` | 短句不再白算 30%~55% 卷积；T 在训练/验证/端侧完全一致 |
 | C 侧动态帧 + 耗时埋点 | `esp32/cmd_model.cpp` | 按 `frames` 构造 Mat；`infer_us`/`vc_model_last_us()` |
 | 结构化解码 | `slots.decode_result(structured=True)` / C `vc_argmax_param_subset` | 非法动作-参数组合直接出局，零算力 |
