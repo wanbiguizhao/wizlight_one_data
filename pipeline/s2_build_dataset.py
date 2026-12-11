@@ -299,32 +299,11 @@ def augment_wave(wav, rng, kind=None):
             rt60=float(rng.uniform(*cfg["rt60_sec"])),
             drr_db=float(rng.uniform(*cfg["drr_db"])),
         )
-    if kind == 2:      # 音量/发声效率：小声不只是降增益（global CMVN 会抵消），
-        # 真正的差异是高频衰减 + 底噪抬高，所以这里做「增益 + 低通 + 加噪」三件套
-        gain_db = float(rng.uniform(*cfg["gain_db"]))
-        out = wav * (10.0 ** (gain_db / 20.0))
-        freqs = _channel_freqs()
-        cut = float(rng.uniform(*cfg["soft_lowpass_hz"]))
-        curve = np.clip(-6.0 * np.log2(np.maximum(freqs, 1.0) / cut), -24.0, 0.0)
-        out = audio_io.apply_spectral_eq(out, freqs, curve)
-        if rng.random() < 0.7:
-            noise = audio_io.synth_noise(
-                "white" if rng.random() < 0.5 else "pink",
-                len(out) / config.SAMPLE_RATE,
-                seed=int(rng.integers(0, 10 ** 6)),
-            )
-            out = audio_io.mix_at_snr(out, noise,
-                                      snr_db=float(rng.uniform(*cfg["soft_snr_db"])))
-        return audio_io.peak_normalize(out, 0.95)
-    if kind == 3:      # 变速（覆盖 spd_slow/spd_fast 实测的 ±30~40%）
+    if kind == 2:      # 音量
+        gain_db = float(rng.uniform(-6.0, 6.0))
+        return audio_io.peak_normalize(wav * (10.0 ** (gain_db / 20.0)), 0.95)
+    if kind == 3:      # 变速（真实语速比合成慢约 20%）
         factor = float(rng.uniform(*cfg["stretch"]))
-        # 放慢后超过窗口上限的会被截掉句尾（动作/参数词），这种样本等于标签噪声，
-        # 所以按当前时长把因子收紧到刚好塞进窗口。
-        max_sec = (0.95 * config.FEATURE["max_frames"]
-                   * config.FEATURE["hop_length"] / float(config.SAMPLE_RATE))
-        dur = len(wav) / float(config.SAMPLE_RATE)
-        if dur / factor > max_sec:      # factor>1 = 变快，时长变为 dur/factor
-            factor = max(1.0, dur / max_sec)
         return audio_io.time_stretch(wav, factor)
     if kind == 4:      # 麦克风频响 + 混响（真实录音的主要差异）
         return audio_io.add_room_reverb(
@@ -443,14 +422,6 @@ def run(args):
                     idx = args.aug + k + 1
                     push_item(split, wav_path, label, dict(base_meta, aug_idx=idx),
                               idx, i, kind=6 if k % 2 == 0 else 3)
-        # 变体补偿（方案B）：语速慢/快、小声这三类泛化最差（实测联合 0.73~0.83，
-        # 中性 0.97），给它们额外造几份对应类型的副本，提高每批占比。
-        tag_kind = config.SPLIT["tag_aug_kind"].get((r.get("instruct_tag") or "").strip())
-        if split == "train" and args.tag_aug > 0 and tag_kind is not None:
-            for k in range(args.tag_aug):
-                idx = args.aug + args.short_aug + k + 1
-                push_item(split, wav_path, label, dict(base_meta, aug_idx=idx),
-                          idx, i, kind=tag_kind)
         if (i + 1) % 200 == 0:
             print(f"  正样本排计划 {i + 1}/{len(rows)}"
                   f"（可用 {valid_added}，跳过 {len(skipped)}）")
@@ -719,8 +690,6 @@ def build_parser():
                    help="短于该时长(秒)的样本额外多做增强，0=关闭短句补偿")
     p.add_argument("--short-aug", type=int, default=config.SPLIT["short_aug"],
                    help="短句额外增强副本数（强制用「句中停顿 / 放慢」两类）")
-    p.add_argument("--tag-aug", type=int, default=config.SPLIT["tag_aug"],
-                   help="语速慢/快、小声三类变体的额外增强副本数（变体补偿），0=关闭")
     p.add_argument("--neg-ratio", type=float, default=config.SPLIT["neg_ratio"])
     p.add_argument("--calib", type=int, default=config.SPLIT["calib"])
     p.add_argument("--max-samples", type=int, default=0, help="只取前 N 条正样本（调试用）")
