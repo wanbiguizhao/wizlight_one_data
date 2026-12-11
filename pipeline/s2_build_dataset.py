@@ -82,32 +82,44 @@ def probe_audio(path):
 # ==========================================================================
 # 划分：按文本分组
 # ==========================================================================
-def assign_text_splits(rows, rng, ratios=None):
-    """同一句文本的所有音色/语速/增强版本只进同一个 split。"""
+def assign_text_splits(rows, rng, ratios=None, locked=None):
+    """同一句文本的所有音色/语速/增强版本只进同一个 split。
+
+    ``locked``（text -> split）是上一次构建留下的划分表。新增数据时如果
+    重新洗牌，同一句话可能从 test 挪进 train：测试集整体换了一批句子，
+    前后两次的指标就不再有可比性（看起来变好/变差一半来自换卷子）。
+    所以已有文本一律沿用旧划分，只给**新文本**分配名额。
+    """
     ratios = ratios or config.SPLIT
+    locked = locked or {}
     by_class = collections.defaultdict(dict)   # key -> {text: None}
     for r in rows:
         key = (r["room_id"], r["action_id"], r["param_id"])
         by_class[key].setdefault(r["text"], None)
 
-    split_of_text = {}
+    split_of_text = dict(locked)               # 先继承旧划分
     for key in sorted(by_class):
         texts = sorted(by_class[key].keys())
-        rng.shuffle(texts)
+        fresh = [t for t in texts if t not in locked]
+        if not fresh:
+            continue
+        rng.shuffle(fresh)
         n = len(texts)
+        want_val = want_test = 0
         if n >= 3:
-            n_val = max(1, int(round(n * ratios["val"])))
-            n_test = max(1, int(round(n * ratios["test"])))
-            if n_val + n_test > n - 1:      # 至少给训练集留 1 句
-                n_val = 1
-                n_test = 1
-        else:
-            n_val = n_test = 0
-        for i, text in enumerate(texts):
-            split_of_text[text] = (
-                "train" if i < n - n_val - n_test
-                else ("val" if i < n - n_test else "test")
-            )
+            want_val = max(1, int(round(n * ratios["val"])))
+            want_test = max(1, int(round(n * ratios["test"])))
+            if want_val + want_test > n - 1:    # 至少给训练集留 1 句
+                want_val = want_test = 1
+        have_val = sum(1 for t in texts if split_of_text.get(t) == "val")
+        have_test = sum(1 for t in texts if split_of_text.get(t) == "test")
+        for text in fresh:
+            if have_val < want_val:
+                split_of_text[text], have_val = "val", have_val + 1
+            elif have_test < want_test:
+                split_of_text[text], have_test = "test", have_test + 1
+            else:
+                split_of_text[text] = "train"
     return split_of_text
 
 
@@ -329,7 +341,18 @@ def run(args):
         rows = [rows[min(int(i * step), len(rows) - 1)] for i in range(args.max_samples)]
 
     rng = np.random.default_rng(args.seed)
-    split_of_text = assign_text_splits(rows, rng)
+    split_map_path = os.path.join(out_dir, "split_texts.csv")
+    locked = {}
+    if args.reuse_split and os.path.exists(split_map_path):
+        locked = {r["text"]: r["split"] for r in common.read_csv(split_map_path)}
+        print(f"[技能2] 沿用上次划分 {len(locked)} 句文本（{split_map_path}）")
+    split_of_text = assign_text_splits(rows, rng, locked=locked)
+    common.write_csv(split_map_path, [{"text": t, "split": s}
+                                      for t, s in sorted(split_of_text.items())])
+    if locked:
+        moved = sum(1 for t, s in split_of_text.items() if locked.get(t, s) != s)
+        print(f"[技能2] 新增文本 {len(split_of_text) - len(locked)} 句，"
+              f"旧文本改判 {moved} 句（应为 0）")
     print(f"[技能2] 读取 {len(rows)} 条正样本，覆盖 {len({r['text'] for r in rows})} 句文本")
 
     valid_total = len(rows)
@@ -651,6 +674,10 @@ def build_parser():
     p = argparse.ArgumentParser(description="技能2：数据集构建 / 增强 / 划分 / 校准集")
     p.add_argument("--labels", default=os.path.join(config.S1_OUT, "labels.csv"))
     p.add_argument("--out", default=config.S2_OUT)
+    p.add_argument("--reuse-split", dest="reuse_split", action="store_true", default=True,
+                   help="沿用 <out>/split_texts.csv 里的文本划分（默认开），保证新旧数据可比")
+    p.add_argument("--no-reuse-split", dest="reuse_split", action="store_false",
+                   help="丢弃旧划分，全部重新洗牌（换卷子，指标不可与之前比较）")
     p.add_argument("--aug", type=int, default=config.SPLIT["aug_per_sample"],
                    help="训练集每条样本的增强副本数，0=关闭")
     p.add_argument("--short-sec", type=float, default=config.SPLIT["short_sec"],

@@ -299,7 +299,34 @@ def run(args):
         return 1
 
     labels_path = os.path.join(out_dir, "labels.csv")
+    merged_note = ""
+    conflicts = []
+    if args.append and os.path.exists(labels_path):
+        # 只给新一批产物传 manifest 时，直接覆盖 labels.csv 会把老数据的标签整批
+        # 丢掉（wav 还在磁盘上，但训练再也读不到）。--append 以 audio_path 为键
+        # 合并：老行保留，同路径以新标签为准，并报出标签漂移的行供人工核对。
+        old_rows = common.read_csv(labels_path)
+        merged = {r["audio_path"]: r for r in old_rows}
+        added = 0
+        for row in imported:
+            prev = merged.get(row["audio_path"])
+            if prev is None:
+                added += 1
+            elif (prev.get("text") != row["text"] or
+                  (prev.get("room_id"), prev.get("action_id"), prev.get("param_id")) !=
+                  (row["room_id"], row["action_id"], row["param_id"])):
+                conflicts.append({"audio_path": row["audio_path"],
+                                  "old": f"{prev.get('text')} / {prev.get('room_id')}",
+                                  "new": f"{row['text']} / {row['room_id']}"})
+            merged[row["audio_path"]] = row
+        merged_note = (f"，合并旧标签：原有 {len(old_rows)} 条，新增 {added} 条，"
+                       f"合计 {len(merged)} 条")
+        imported = list(merged.values())
     common.write_csv(labels_path, imported)
+    if conflicts:
+        common.write_csv(os.path.join(out_dir, "label_conflicts.csv"), conflicts)
+        print(f"  [注意] {len(conflicts)} 条同名文件的标签与旧记录不一致，"
+              f"已按新标签写入，明细见 label_conflicts.csv")
 
     total_dur = sum(float(r["duration_sec"]) for r in imported if r["duration_sec"])
     report = {
@@ -320,13 +347,15 @@ def run(args):
         "per_spk": dict(per_spk),
         "per_instruct_group": dict(per_group),
         "num_texts": len({r["text"] for r in imported}),
+        "merged": bool(args.append),
+        "label_conflicts": len(conflicts),
     }
     common.write_json(os.path.join(out_dir, "import_report.json"), report)
 
     common.banner(
         f"完成：{len(imported)} 条可用（转换 {counters['converted']} / 复用 {counters['reused']}），"
         f"{report['total_duration_sec']} 秒音频，跳过 {counters['skipped']}，"
-        f"失败 {counters['failed']}")
+        f"失败 {counters['failed']}{merged_note}")
     print(f"  labels : {labels_path}")
     print(f"  文本数  : {report['num_texts']}")
     print(f"  下一步  : python pipeline/s2_build_dataset.py --labels {labels_path}")
@@ -349,6 +378,8 @@ def build_parser():
     p.add_argument("--only-ok", action="store_true", help="只导 status=ok，丢掉 warn")
     p.add_argument("--limit", type=int, default=0)
     p.add_argument("--overwrite", action="store_true", help="重写已存在的输出 wav")
+    p.add_argument("--append", action="store_true",
+                   help="把这一批并入已有的 labels.csv（多批 TTS 产物时必须加）")
     p.add_argument("--dry-run", action="store_true", help="只做映射与体检，不写 wav")
     return p
 
