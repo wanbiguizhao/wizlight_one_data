@@ -155,13 +155,22 @@ def capture_manual(source, max_sec=15.0):
             break
     floor = float(_np.percentile([db_fs(b) for b in drained], 10)) if drained else -120.0
 
+    # 清掉提问时残留的按键（比如连按两下回车）：否则这一遍会被立刻判停，
+    # 录出 0.00s 的空片段，而现场只会看到「峰值 -120 dBFS，这一遍作废」。
+    if msvcrt is not None:
+        for _ in range(32):
+            if not msvcrt.kbhit():
+                break
+            msvcrt.getwch()
+
     seg = []
     stopped = False
     t0 = _t.monotonic()
     while _t.monotonic() - t0 < max_sec:
         if msvcrt is not None and msvcrt.kbhit():
             key = msvcrt.getwch()
-            if key in ("0", "\x1b"):
+            # 开头 0.15 s 内按下的 0/ESC 一律当误触忽略，不能把整遍作废
+            if key in ("0", "\x1b") and _t.monotonic() - t0 >= 0.15:
                 stopped = True
                 break
         try:
@@ -170,6 +179,7 @@ def capture_manual(source, max_sec=15.0):
             continue
         sys.stderr.write(f"\r  录音中 {_t.monotonic() - t0:5.2f}s  按 0 结束 ")
         sys.stderr.flush()
+    elapsed = _t.monotonic() - t0
     sys.stderr.write("\r" + " " * 46 + "\r")
     sys.stderr.flush()
 
@@ -183,7 +193,8 @@ def capture_manual(source, max_sec=15.0):
     if not seg:
         return (_np.zeros(0, dtype=_np.float32),
                 {"dur": 0.0, "speech": 0.0, "peak_db": -120.0,
-                 "floor_db": floor, "stopped": stopped})
+                 "floor_db": floor, "stopped": stopped,
+                 "blocks": 0, "elapsed": elapsed})
 
     x = _np.concatenate(seg).astype(_np.float32, copy=False)
     dbs = [db_fs(b) for b in seg]
@@ -204,6 +215,8 @@ def capture_manual(source, max_sec=15.0):
         "peak_db": float(peak_db),
         "floor_db": floor,
         "stopped": stopped,
+        "blocks": len(seg),
+        "elapsed": elapsed,
     }
     return x - float(x.mean()), stats
 
@@ -229,12 +242,34 @@ def run_script_session(args, backend, desc, source, thresholds, script, max_ms):
     count = ok = rejected = failed = 0
     confs, latencies = [], []
     out_dir = args.dump_dir
-    print(f"[脚本] {len(script)} 句 | 噪声底 {noise_db:.1f} dBFS | "
-          f"触发阈值 {thr:.1f} dBFS | 落盘 {out_dir}")
-
     repeat = max(1, int(getattr(args, "repeat", 1)))
     expect = len(script) * repeat
     missed = 0
+    no_data = 0
+
+    print(f"[脚本] {len(script)} 句 × {repeat} 遍 = {expect} 条 | "
+          f"设备 {desc} | sr {source.sr} | 噪声底 {noise_db:.1f} dBFS | "
+          f"触发阈值 {thr:.1f} dBFS | 落盘 {out_dir}")
+
+    # 开录前预检：2 秒内一块音频都没读到，说明设备/权限有问题，
+    # 否则会像现在这样把 60 遍全部录成 0.00s 的空片段才发现。
+    if manual:
+        import queue as _q
+        got = 0
+        t_probe = _t.monotonic()
+        while _t.monotonic() - t_probe < 2.0 and got < 5:
+            try:
+                source.read(timeout=0.2)
+                got += 1
+            except _q.Empty:
+                pass
+        if got == 0:
+            print("\n[中止] 麦克风 2 秒内没有产出任何音频块。", flush=True)
+            print("  先排查：1) 系统是否静音/禁用该麦克风；2) 是否被别的程序独占；"
+                  "3) --list-devices 里选的设备对不对；4) Windows 隐私设置是否禁止应用访问麦克风。",
+                  flush=True)
+            return 1
+        print(f"[预检] 麦克风正常（2 秒内读到 {got} 块，sr={source.sr}）", flush=True)
 
     try:
         for i, label in enumerate(script, 1):
@@ -271,6 +306,17 @@ def run_script_session(args, backend, desc, source, thresholds, script, max_ms):
                 )
                 if dur < 0.3:
                     missed += 1
+                    cap = cap or {}
+                    if cap.get("blocks", 1) == 0:
+                        print(f"  [错误] 这一遍一帧音频都没读到（等了 "
+                              f"{cap.get('elapsed', 0):.1f}s）。", flush=True)
+                        print("  连续两次这样说明麦克风侧断了，继续录没有意义，已中止。",
+                              flush=True)
+                        no_data += 1
+                        if no_data >= 2:
+                            return 1
+                        continue
+                    no_data = 0
                     print(f"  [跳过] 只有 {dur:.2f}s（峰值 {peak_db:.1f} dBFS），"
                           f"这一遍作废", flush=True)
                     continue
