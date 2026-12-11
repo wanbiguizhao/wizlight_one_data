@@ -667,9 +667,11 @@ def build_parser():
     p.add_argument("--param", default="", help="ncnn .param 路径")
     p.add_argument("--bin", default="", help="ncnn .bin 路径")
     p.add_argument("--torch-model", default="", help="TorchScript .pt 路径")
-    p.add_argument("--input-blob", default="in0")
-    p.add_argument("--output-blobs", default="room,action,param",
-                   help="ncnn 三个输出 blob 名，逗号分隔")
+    p.add_argument("--input-blob", default="",
+                   help="ncnn 输入 blob 名；留空则从 param 反读（默认 in0）")
+    p.add_argument("--output-blobs", default="",
+                   help="ncnn 三个输出 blob 名，逗号分隔；留空则从 param 反读。"
+                        "pnnx 导出的名字通常是 out0/out1/out2，写死 room/action/param 会 extract 失败")
     p.add_argument("--device", default="cpu")
     p.add_argument("--allow-surrogate", action="store_true",
                    help="允许 auto 退化到 surrogate（仅链路自检，结果无意义）")
@@ -698,8 +700,8 @@ def main(argv=None):
     common.setup_console()
     args = build_parser().parse_args(argv)
     args.output_blobs = [b.strip() for b in args.output_blobs.split(",") if b.strip()]
-    if len(args.output_blobs) != 3:
-        raise SystemExit("--output-blobs 必须是三个 blob 名")
+    if args.output_blobs and len(args.output_blobs) != 3:
+        raise SystemExit("--output-blobs 必须是三个 blob 名（或直接留空，从 param 自动反读）")
     if args.csv and args.inputs:
         raise SystemExit("--csv 与位置参数（wav/目录）不能同时使用")
 
