@@ -74,6 +74,8 @@ python pipeline/s2_build_dataset.py --labels pipeline/build/s1_tts/labels.csv \
 #    特征逐条写 memmap，不在内存里堆 list，峰值内存与样本数无关；
 #    2 GB 的容器（如 AutoDL 无卡模式）也能一次跑完 8930 条，
 #    不需要 --max-samples 分批。老版本会在 np.stack + astype 处被 OOM kill（exit=137）。
+#    --workers 默认自动（min(16, CPU-1)）多进程提特征，产物与 --workers 1 逐字节一致；
+#    --chunk 是每个任务的样本数（默认 32），一般不用动。
 
 # 3. 训练（需 torch）
 python pipeline/s3_train.py --data-dir pipeline/build/s2_dataset --epochs 60

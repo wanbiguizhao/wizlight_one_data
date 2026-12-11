@@ -21,6 +21,7 @@ import argparse
 import collections
 import os
 import time
+from concurrent.futures import ProcessPoolExecutor
 
 import numpy as np
 
@@ -326,9 +327,117 @@ def _load_wave(path):
 
 
 # ==========================================================================
+# 特征提取（可多进程）
+# 同一条音频的多个增强副本在计划里已被打乱到不同位置，所以块内先按路径排序，
+# 让它们重新聚在一起，LRU 缓存才有意义；进程只返回数组，写 memmap 在父进程做。
+# ==========================================================================
+def _probe_chunk(paths):
+    """worker 入口：批量校验 wav，返回 [(ok, reason)]。"""
+    return [probe_audio(p) for p in paths]
+
+
+_WORKER_STATE = {"seed": 0, "wav": collections.OrderedDict()}
+
+
+def _init_worker(seed):
+    _WORKER_STATE["seed"] = int(seed)
+    _WORKER_STATE["wav"].clear()
+
+
+def _load_wave_cached(path, cap=8):
+    """带 LRU 的解码缓存：同一 wav 的多个增强副本只解码一次。"""
+    cache = _WORKER_STATE["wav"]
+    if path in cache:
+        cache.move_to_end(path)
+        return cache[path]
+    wav = _load_wave(path)
+    cache[path] = wav
+    if len(cache) > cap:
+        cache.popitem(last=False)
+    return wav
+
+
+def _extract_chunk(rows):
+    """worker 入口：rows=[(wav_path, aug_idx, seed_key, kind)]，按入参顺序返回
+    [(feat, n_valid, pad_value, err)]。
+
+    块内按路径排序再算，让同一条 wav 的增强副本落在相邻位置；返回顺序仍是入参顺序。
+    增强的随机源由 (seed, seed_key, aug_idx) 派生，与遍历顺序无关，结果可复现。
+    """
+    out = [None] * len(rows)
+    for k in sorted(range(len(rows)), key=lambda j: rows[j][0]):
+        path, aug_idx, seed_key, kind = rows[k]
+        try:
+            wav = _load_wave_cached(path).copy()      # 防增强/特征就地改写缓存
+            if aug_idx > 0:
+                wav = augment_wave(
+                    wav, _aug_rng(_WORKER_STATE["seed"], seed_key, aug_idx), kind=kind)
+            feat, n_valid, pad_value = features.extract_fixed_with_len(wav)
+            if not np.isfinite(feat).all():
+                raise ValueError("特征含 NaN/Inf")
+            out[k] = (feat, int(n_valid), pad_value, None)
+        except Exception as exc:
+            out[k] = (None, 0, 0.0, f"{path} | {type(exc).__name__}: {exc}")
+    return out
+
+
+def _resolve_workers(n):
+    """--workers 0 表示自动：留 1 个核给父进程，最多 16。
+
+    父进程要写 memmap + 收特征，占 1 个核；再往上加 worker 的收益被
+    磁盘读和进程间搬数据吃掉，所以封顶 16。
+    """
+    if n and n > 0:
+        return max(1, int(n))
+    return max(1, min(16, (os.cpu_count() or 1) - 1))
+
+
+def _bounded_map(pool, items, fn, chunk, workers, label="", step=None):
+    """按块并行执行 fn，按原顺序产出每块结果。
+
+    * 块数远多于 worker：尾块自动均衡，个别慢样本不会拖住整条流水线；
+    * 在飞任务只保留 ``workers*3`` 块，父进程内存与样本总数无关
+      （全部特征约 63000*62KB = 4GB，一次性返回必然 OOM）；
+    * pool 为 None 时退化为串行，结果与并行逐字节一致。
+    """
+    if not items:
+        return
+    chunk = max(1, int(chunk))
+    chunks = [items[i:i + chunk] for i in range(0, len(items), chunk)]
+    total = len(items)
+    step = max(1, int(step or max(1, total // 20)))
+
+    def report(done, n):
+        if label and (done == total or done % step < n):
+            print(f"{label} {done}/{total}")
+
+    if pool is None:
+        done = 0
+        for part in chunks:
+            res = fn(part)
+            done += len(part)
+            report(done, len(part))
+            yield res
+        return
+
+    pending = collections.deque()
+    window = max(1, workers * 3)
+    idx = 0
+    done = 0
+    while idx < len(chunks) or pending:
+        while idx < len(chunks) and len(pending) < window:
+            pending.append(pool.submit(fn, chunks[idx]))
+            idx += 1
+        res = pending.popleft().result()
+        done += len(res)
+        report(done, len(res))
+        yield res
+
+
+# ==========================================================================
 # 主流程
 # ==========================================================================
-def run(args):
+def run(args, pool=None, workers=1):
     t0 = time.time()
     source = os.path.abspath(args.labels)
     labels_dir = os.path.dirname(source)
@@ -393,11 +502,17 @@ def run(args):
         })
 
     # ---------- 正样本 ----------
+    # 校验（解一遍 wav）与提特征（再解一遍）都按块并行：6 万条时这两趟各占
+    # 几十秒到几分钟，串行是「特征 200/62984」那种慢的主因。
     valid_added = 0
+    pos_paths = [_audio_abspath(labels_dir, r["audio_path"]) for r in rows]
+    probes = [p for part in _bounded_map(
+        pool, pos_paths, _probe_chunk, max(64, args.chunk * 8), workers,
+        "  正样本排计划", step=2000) for p in part]
     for i, r in enumerate(rows):
         split = split_of_text[r["text"]]
-        wav_path = _audio_abspath(labels_dir, r["audio_path"])
-        ok, reason = probe_audio(wav_path)
+        wav_path = pos_paths[i]
+        ok, reason = probes[i]
         if not ok:
             mark_skipped(wav_path, r["text"], reason, "positive")
             continue
@@ -422,9 +537,6 @@ def run(args):
                     idx = args.aug + k + 1
                     push_item(split, wav_path, label, dict(base_meta, aug_idx=idx),
                               idx, i, kind=6 if k % 2 == 0 else 3)
-        if (i + 1) % 200 == 0:
-            print(f"  正样本排计划 {i + 1}/{len(rows)}"
-                  f"（可用 {valid_added}，跳过 {len(skipped)}）")
 
     if valid_added == 0:
         raise SystemExit(
@@ -444,9 +556,13 @@ def run(args):
     quota["train"] = max(0, quota["train"])
 
     neg_cursor = {"train": 0, "val": 0, "test": 0}
+    neg_paths = [os.path.join(out_dir, "negatives", r["audio_path"]) for r in neg_rows]
+    neg_ok = [p for part in _bounded_map(
+        pool, neg_paths, _probe_chunk, max(64, args.chunk * 8), workers,
+        "  负样本校验", step=2000) for p in part]
     for j, r in enumerate(neg_rows):
-        path = os.path.join(out_dir, "negatives", r["audio_path"])
-        ok, reason = probe_audio(path)
+        path = neg_paths[j]
+        ok, reason = neg_ok[j]
         if not ok:
             mark_skipped(path, "", reason, "negative")
             continue
@@ -497,28 +613,23 @@ def run(args):
         pad_values = (np.empty((n, n_mels), dtype=np.float32) if band_cmvn
                       else np.empty(n, dtype=np.float32))
         n_trunc = 0
-        for i, it in enumerate(items):
-            try:
-                wav = _load_wave(it["wav_path"])
-                if it["aug_idx"] > 0:
-                    wav = augment_wave(
-                        wav, _aug_rng(args.seed, it["seed_key"], it["aug_idx"]),
-                        kind=it.get("kind"))
-                feat, n_valid, pad_value = features.extract_fixed_with_len(wav)
-                if not np.isfinite(feat).all():
-                    raise ValueError("特征含 NaN/Inf")
-            except Exception as exc:
-                raise SystemExit(
-                    f"特征提取失败: {it['wav_path']} | {type(exc).__name__}: {exc}\n"
-                    f"计划阶段已校验过音频；若仍失败，请删除该文件后重跑。"
-                )
-            xm[i, 0] = feat
-            y[i] = it["label"]
-            lens[i] = n_valid
-            pad_values[i] = pad_value
-            n_trunc += int(n_valid >= max_frames)
-            if (i + 1) % 200 == 0 or i + 1 == n:
-                print(f"  {split} 特征 {i + 1}/{n}")
+        light = [(it["wav_path"], it["aug_idx"], it["seed_key"], it.get("kind"))
+                 for it in items]
+        done = 0
+        for part in _bounded_map(pool, light, _extract_chunk, args.chunk, workers,
+                                 f"  {split} 特征"):
+            for feat, n_valid, pad_value, err in part:
+                if err:
+                    raise SystemExit(
+                        f"特征提取失败: {err}\n"
+                        f"计划阶段已校验过音频；若仍失败，请删除该文件后重跑。"
+                    )
+                xm[done, 0] = feat
+                y[done] = items[done]["label"]
+                lens[done] = n_valid
+                pad_values[done] = pad_value
+                n_trunc += int(n_valid >= max_frames)
+                done += 1
         xm.flush()
         del xm
 
@@ -602,6 +713,7 @@ def run(args):
         "created_at": time.strftime("%Y-%m-%d %H:%M:%S"),
         "source_labels": source,
         "seed": args.seed,
+        "parallel": {"workers": int(workers), "chunk": int(args.chunk)},
         "input_shape": list(shape),
         "feature": config.FEATURE,
         "labels": slots.labels_for_json(),
@@ -697,6 +809,10 @@ def build_parser():
     p.add_argument("--cmvn", choices=("global", "frame", "band"), default="",
                    help="覆盖 config.FEATURE['cmvn']，留空沿用 config（会写进 meta）")
     p.add_argument("--regenerate-negatives", action="store_true")
+    p.add_argument("--workers", type=int, default=0,
+                   help="特征提取进程数，0=自动（min(16, CPU-1)），1=串行")
+    p.add_argument("--chunk", type=int, default=32,
+                   help="单个任务的样本条数：越小越均衡，越大进程间通信越少")
     p.add_argument("--strict", action="store_true",
                    help="遇到损坏/截断的 wav 立即失败；默认跳过并记录到 skipped.csv")
     return p
@@ -707,7 +823,20 @@ def main(argv=None):
     args = build_parser().parse_args(argv)
     if getattr(args, "cmvn", ""):
         config.FEATURE["cmvn"] = args.cmvn
-    return run(args)
+    workers = _resolve_workers(args.workers)
+    _init_worker(args.seed)      # 串行路径也要有种子，否则增强随机源退化成 0
+    pool = None
+    if workers > 1:
+        # 全流程（校验 / 提特征）共用同一个池：Windows 上进程是 spawn，
+        # 每个 worker 要重新 import numpy，池建一次比每阶段建一次省事。
+        pool = ProcessPoolExecutor(max_workers=workers, initializer=_init_worker,
+                                   initargs=(args.seed,))
+        print(f"[技能2] 并行：{workers} 进程（chunk={args.chunk}）")
+    try:
+        return run(args, pool=pool, workers=workers)
+    finally:
+        if pool is not None:
+            pool.shutdown(wait=False, cancel_futures=True)
 
 
 if __name__ == "__main__":
