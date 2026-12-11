@@ -683,13 +683,15 @@ class WinMMSource:
             except Exception:
                 self.errors += 1
 
+        # 只能清 WHDR_DONE，不能把 dwFlags 整体置 0：
+        # WHDR_PREPARED(0x2) 也在同一字段里，清零后 waveInAddBuffer 会返回
+        # 34(WAVERR_UNPREPARED)，6 个缓冲区各填一次后整条流就断死。
         hdr.dwBytesRecorded = 0
-        hdr.dwFlags = 0
-        try:
-            api["winmm"].waveInAddBuffer(
-                self.handle, ctypes.byref(hdr), ctypes.sizeof(api["WAVEHDR"]),
-            )
-        except Exception:
+        hdr.dwFlags = int(hdr.dwFlags) & ~api["WHDR_DONE"]
+        ret = api["winmm"].waveInAddBuffer(
+            self.handle, ctypes.byref(hdr), ctypes.sizeof(api["WAVEHDR"]),
+        )
+        if ret != api["MMSYSERR_NOERROR"]:
             self.errors += 1
 
     def read(self, timeout=0.5):
