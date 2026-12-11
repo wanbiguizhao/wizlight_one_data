@@ -1078,6 +1078,8 @@ def build_parser():
                         "用于真实域标定")
     p.add_argument("--no-infer", action="store_true",
                    help="只录音落盘、不加载模型也不推理（需配合 --script 使用）")
+    p.add_argument("--manual-stop", action="store_true",
+                   help="手动结束录音：按回车开始，说完按 0 结束（0 不用回车）")
 
     # ---- 模型（与技能6 同名同义）----------------------------------------
     p.add_argument("--model-dir", default=config.S3_OUT,

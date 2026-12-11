@@ -2,11 +2,18 @@ import sys
 
 
 def capture_once(source, threshold_db, max_sec=4.0, end_silence_ms=700.0,
-                 pre_roll_ms=250.0, start_timeout_sec=15.0):
+                 pre_roll_ms=250.0, start_timeout_sec=60.0,
+                 min_active_sec=0.25, onset_blocks=2):
     """按键触发的一次性录音：等起音 -> 收到自然停顿 -> 返回整句。
 
     与连续 VAD 的区别：起止都由这一次按键圈定，句中的短暂停顿不会把一句话
     切成两段，脚本标签也就不会错位。
+
+    几个容易踩的坑：
+    * 按回车前采集队列一直在积压，必须整段清空，否则旧音频会被当成这一句；
+    * 判停不能用「块数 × 名义块长」——积压块是瞬间读出的，会误判成静音很久；
+    * 单块咔哒/噪声不能直接起句，过短的段要回到等待状态，而不是结束整句；
+    * 起音超时不能太短，否则还没开口就被静默跳过。
     """
     import collections
     import queue as _q
@@ -17,63 +24,188 @@ def capture_once(source, threshold_db, max_sec=4.0, end_silence_ms=700.0,
 
     block_size = int(getattr(source, "block", 0) or 0)
     block_sec = (block_size / float(source.sr)) if block_size > 0 else 0.1
-    pre = collections.deque(maxlen=max(1, int(round(pre_roll_ms / 1000.0 / block_sec))))
+    pre = collections.deque(
+        maxlen=max(onset_blocks, int(round(pre_roll_ms / 1000.0 / block_sec)))
+    )
 
-    # 按回车之前麦克风一直在采集，队列里积压的是上一句的尾巴和环境音。
-    # 必须清空整个积压（只保留最后 pre_roll 长度的块当预卷），否则积压块会
-    # 被瞬间连续读出：既可能把上一句当成这一句的起点，也会让「块数 × 块长」
-    # 在毫秒内就凑够静音时长，表现为一按回车就结束。
+    # 清空按回车前的积压（最多 100 块），并用这段静音重估噪声底：
+    # 比启动时只测 0.6 s 更能跟上环境噪声的变化。
+    drained = []
     for _ in range(100):
         try:
-            pre.append(source.read(timeout=0.01))
+            drained.append(source.read(timeout=0.01))
         except _q.Empty:
             break
+    if len(drained) >= 5:
+        floor = float(_np.percentile([db_fs(b) for b in drained], 10))
+        threshold_db = max(floor + 10.0, -80.0)
+    pre.clear()
 
     seg = []
+    active = 0
+    hot = 0
     started = False
     t_wait = _t.monotonic()
+    t_hint = t_wait
     t_speech = None
     t_last_voice = None
     last_voice = -1
+
+    def rearm():
+        nonlocal seg, active, hot, started, t_wait, t_speech, t_last_voice, last_voice
+        seg = []
+        active = 0
+        hot = 0
+        started = False
+        t_wait = _t.monotonic()
+        t_speech = None
+        t_last_voice = None
+        last_voice = -1
+        pre.clear()
 
     while True:
         try:
             block = source.read(timeout=0.5)
         except _q.Empty:
-            if not started and _t.monotonic() - t_wait > start_timeout_sec:
+            if started:
+                if _t.monotonic() - t_last_voice >= end_silence_ms / 1000.0:
+                    if active * block_sec >= min_active_sec:
+                        break
+                    rearm()
+                    print("  [重试] 没形成有效语句，继续等这一句…", flush=True)
+            elif _t.monotonic() - t_wait > start_timeout_sec:
                 return _np.zeros(0, dtype=_np.float32)
-            if started and _t.monotonic() - t_last_voice >= end_silence_ms / 1000.0:
-                break
             continue
 
         db = db_fs(block)
         if not started:
             pre.append(block)
             if db > threshold_db:
-                started = True
-                seg = list(pre)
-                t_speech = _t.monotonic()
-                t_last_voice = t_speech
-                last_voice = len(seg) - 1
-            elif _t.monotonic() - t_wait > start_timeout_sec:
-                return _np.zeros(0, dtype=_np.float32)
+                hot += 1
+                # 连续 onset_blocks 块都有声才算起句，单块咔哒/瞬态不算
+                if hot >= onset_blocks:
+                    started = True
+                    seg = list(pre)
+                    active = onset_blocks
+                    t_speech = _t.monotonic()
+                    t_last_voice = t_speech
+                    last_voice = len(seg) - 1
+            else:
+                hot = 0
+                if _t.monotonic() - t_wait > start_timeout_sec:
+                    return _np.zeros(0, dtype=_np.float32)
+                if _t.monotonic() - t_hint > 10.0:
+                    print("  [等待] 还没听到起音，请正常说这句话…", flush=True)
+                    t_hint = _t.monotonic()
             continue
 
         seg.append(block)
         if db > threshold_db:
+            active += 1
             t_last_voice = _t.monotonic()
             last_voice = len(seg) - 1
+
         # 判停用真实经过的时间，而不是「静音块数 × 名义块长」：
         # 队列有积压时块会被瞬间读空，按块数会误判成已经静音很久。
         if _t.monotonic() - t_last_voice >= end_silence_ms / 1000.0:
-            break
+            if active * block_sec >= min_active_sec:
+                break
+            rearm()
+            print("  [重试] 没形成有效语句，继续等这一句…", flush=True)
+            continue
         if _t.monotonic() - t_speech > max_sec:
-            break
+            if active * block_sec >= min_active_sec:
+                break
+            rearm()
+            print("  [重试] 没形成有效语句，继续等这一句…", flush=True)
+            continue
 
     if last_voice < 0:
         return _np.zeros(0, dtype=_np.float32)
     x = _np.concatenate(seg[:last_voice + 1]).astype(_np.float32, copy=False)
     return x - float(x.mean())
+
+
+def capture_manual(source, max_sec=15.0):
+    """回车开始、按 0 结束的纯手动录音，不做 VAD 自动判停。
+
+    适合构建数据集：起点和终点都由人确定，避免自动判停把句子截短或误触发。
+    首尾只按能量做一次轻裁剪，去掉拖尾静音。
+    """
+    import queue as _q
+    import time as _t
+
+    import numpy as _np
+    from s7_mic_infer import db_fs
+
+    try:
+        import msvcrt
+    except Exception:
+        msvcrt = None
+
+    block_size = int(getattr(source, "block", 0) or 0)
+    block_sec = (block_size / float(source.sr)) if block_size > 0 else 0.1
+
+    # 清空按回车前的积压
+    drained = []
+    for _ in range(100):
+        try:
+            drained.append(source.read(timeout=0.01))
+        except _q.Empty:
+            break
+    floor = float(_np.percentile([db_fs(b) for b in drained], 10)) if drained else -120.0
+
+    seg = []
+    stopped = False
+    t0 = _t.monotonic()
+    while _t.monotonic() - t0 < max_sec:
+        if msvcrt is not None and msvcrt.kbhit():
+            key = msvcrt.getwch()
+            if key in ("0", "\x1b"):
+                stopped = True
+                break
+        try:
+            seg.append(source.read(timeout=0.1))
+        except _q.Empty:
+            continue
+        sys.stderr.write(f"\r  录音中 {_t.monotonic() - t0:5.2f}s  按 0 结束 ")
+        sys.stderr.flush()
+    sys.stderr.write("\r" + " " * 46 + "\r")
+    sys.stderr.flush()
+
+    # 清掉收尾时可能残留的按键（比如习惯性敲的回车），别让下一句 input 直接跳过
+    if msvcrt is not None:
+        for _ in range(16):
+            if not msvcrt.kbhit():
+                break
+            msvcrt.getwch()
+
+    if not seg:
+        return (_np.zeros(0, dtype=_np.float32),
+                {"dur": 0.0, "speech": 0.0, "peak_db": -120.0,
+                 "floor_db": floor, "stopped": stopped})
+
+    x = _np.concatenate(seg).astype(_np.float32, copy=False)
+    dbs = [db_fs(b) for b in seg]
+    gate = max(floor + 6.0, -60.0)
+    hot = [j for j, d in enumerate(dbs) if d > gate]
+    if hot:
+        a = max(0, hot[0] - 2)
+        b = min(len(seg), hot[-1] + 3)
+        x = _np.concatenate(seg[a:b]).astype(_np.float32, copy=False)
+        speech = len(hot) * block_sec
+    else:
+        speech = 0.0
+
+    peak_db = 20.0 * _np.log10(max(float(_np.max(_np.abs(x))) if x.size else 0.0, 1e-12))
+    stats = {
+        "dur": len(x) / float(source.sr),
+        "speech": speech,
+        "peak_db": float(peak_db),
+        "floor_db": floor,
+        "stopped": stopped,
+    }
+    return x - float(x.mean()), stats
 
 
 def run_script_session(args, backend, desc, source, thresholds, script, max_ms):
@@ -91,6 +223,7 @@ def run_script_session(args, backend, desc, source, thresholds, script, max_ms):
     _, noise_db = measure_gain(source, seconds=0.6)
     thr = max(noise_db + 12.0, noise_target)
     no_infer = bool(getattr(args, "no_infer", False))
+    manual = bool(getattr(args, "manual_stop", False))
 
     log = open(args.jsonl, "a", encoding="utf-8", newline="\n") if args.jsonl else None
     count = ok = rejected = failed = 0
@@ -103,17 +236,41 @@ def run_script_session(args, backend, desc, source, thresholds, script, max_ms):
         for i, label in enumerate(script, 1):
             print(f"\n▶ 第 {i}/{len(script)} 句，请说：「{label}」", flush=True)
             try:
-                input("  按回车开始录音（说完停顿一下会自动结束）...")
+                if manual:
+                    input("  按回车开始，说完按 0 结束（0 不用回车）...")
+                else:
+                    input("  按回车开始录音（说完停顿一下会自动结束）...")
             except EOFError:
                 break
 
-            audio = capture_once(
-                source, thr, max_sec=min(4.0, max_ms / 1000.0 + 0.3),
-                end_silence_ms=args.end_silence_ms,
+            if manual:
+                audio, cap = capture_manual(
+                    source, max_sec=min(15.0, max_ms / 1000.0 + 10.0),
+                )
+            else:
+                audio = capture_once(
+                    source, thr, max_sec=min(4.0, max_ms / 1000.0 + 0.3),
+                    end_silence_ms=args.end_silence_ms,
+                )
+                cap = None
+
+            dur = len(audio) / float(source.sr)
+            peak_db = (
+                20.0 * _np.log10(max(float(_np.abs(audio).max()), 1e-12))
+                if audio.size else -120.0
             )
-            if audio.size < int(0.3 * source.sr):
-                print("  [跳过] 没听到语音，这一句重录即可", flush=True)
+            if dur < 0.3:
+                print(f"  [跳过] 只有 {dur:.2f}s（峰值 {peak_db:.1f} dBFS），"
+                      f"这一句重录即可", flush=True)
                 continue
+
+            if cap is not None:
+                print(f"  [录制] 时长 {dur:.2f}s | 有声 {cap['speech']:.2f}s | "
+                      f"峰值 {peak_db:.1f} dBFS | 噪声底 {cap['floor_db']:.1f} dBFS",
+                      flush=True)
+            else:
+                print(f"  [录制] 时长 {dur:.2f}s | 峰值 {peak_db:.1f} dBFS",
+                      flush=True)
 
             audio = normalize_utterance(audio, args.normalize_peak)
 
@@ -126,7 +283,9 @@ def run_script_session(args, backend, desc, source, thresholds, script, max_ms):
                 if log:
                     log.write(json.dumps(
                         {"index": i, "audio": f"script:{i}",
-                         "label": label, "reason": "no_infer"},
+                         "label": label, "reason": "no_infer",
+                         "dur": round(dur, 3), "peak_db": round(peak_db, 2),
+                         "manual": manual},
                         ensure_ascii=False,
                     ) + "\n")
                     log.flush()
