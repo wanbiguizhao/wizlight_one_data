@@ -273,6 +273,8 @@ def make_result(audio_path, probs, thresholds, topk=3, **extras):
             slots.PARAM_TEXT_BY_ID, PARAM_CODES, slots.INVALID_PARAM,
         ),
         "binding_fixed": bool(decoded["binding_fixed"]),
+        # 三头完整概率：给 calib_real.py 对答案/扫阈值用（CSV 输出不含这一列）
+        "probs": [[round(float(v), 6) for v in probs[h]] for h in range(3)],
     }
     if topk and topk > 1:
         result["topk"] = _topk_payload(probs, topk)
