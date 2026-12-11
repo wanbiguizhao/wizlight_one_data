@@ -241,17 +241,104 @@ def fft_convolve(x, ir):
     return y.astype(np.float32)
 
 
-def add_reverb(x, rng, sr=None, rt60=0.35, wet=0.25):
-    """用指数衰减噪声做简易房间冲激响应。"""
+def add_room_reverb(x, rng, sr=None, rt60=0.30, drr_db=12.0):
+    """按 DRR 参数化的房间混响：直达声幅度保持 1，拖尾能量由 drr_db 决定。
+
+    不用「干湿比例」混合：那种写法会把直达声压低、再对湿信号做峰值归一化，
+    等于把能量变化又抵消一次，表达不了「麦克风离说话人有多远」。
+    这里把 IR 写成
+        h[0] = 1                                  （直达声）
+        h[t>0] = 指数衰减噪声，总能量 = 10^(-DRR/10)
+    卷积后直达声不变，混响能量严格等于 DRR，rt60 控制拖尾长度。
+    """
     sr = int(sr or config.SAMPLE_RATE)
+    x = np.asarray(x, dtype=np.float32)
     n_ir = max(1, int(rt60 * 1.2 * sr))
     t = np.arange(n_ir, dtype=np.float32) / sr
-    ir = rng.standard_normal(n_ir).astype(np.float32) * np.exp(-6.9 * t / max(rt60, 1e-3))
-    ir[0] = 1.0
-    ir = ir / (np.sum(np.abs(ir)) + 1e-8)
-    wet_sig = fft_convolve(x, ir)[: len(x)]
-    wet_sig = peak_normalize(wet_sig, 0.95)
-    return ((1.0 - wet) * x + wet * wet_sig).astype(np.float32)
+    ir = rng.standard_normal(n_ir).astype(np.float32) * np.exp(
+        -6.9 * t / max(rt60, 1e-3))
+    ir[: max(1, int(0.002 * sr))] = 0.0        # 直达声后 2 ms 内不叠混响
+    e_tail = float(np.sum(ir.astype(np.float64) ** 2))
+    if e_tail > 0:
+        ir *= math.sqrt(10.0 ** (-float(drr_db) / 10.0) / e_tail)
+    ir[0] += 1.0
+    return fft_convolve(x, ir)[: len(x)].astype(np.float32)
+
+
+def apply_spectral_eq(x, freqs_hz, gains_db, sr=None):
+    """零相位频响增益：按 (freqs_hz, gains_db) 曲线改幅度谱，相位不动。
+
+    用来复现真实麦克风/房间的 LTAS 倾斜（实测曲线见 ``config.CHANNEL``）。
+    曲线之外的频点按端点值保持平坦；首尾做镜像填充，避免 FFT 循环卷积
+    把两端接回一起。
+    """
+    x = np.asarray(x, dtype=np.float32)
+    n = int(x.size)
+    if n < 8:
+        return x
+    sr = int(sr or config.SAMPLE_RATE)
+    pad = min(max(64, n // 20), 4096)
+    y = np.pad(x, (pad, pad), mode="reflect")
+    nfft = 1 << int(math.ceil(math.log2(y.size)))
+    gain = np.interp(
+        np.fft.rfftfreq(nfft, 1.0 / sr),
+        np.asarray(freqs_hz, dtype=np.float64),
+        10.0 ** (np.asarray(gains_db, dtype=np.float64) / 20.0),
+    )
+    out = np.fft.irfft(np.fft.rfft(y, nfft) * gain, nfft)[pad: pad + n]
+    return out.astype(np.float32)
+
+
+def _frame_db(x, win, hop):
+    n = 1 + (len(x) - win) // hop
+    if n <= 0:
+        return np.full(1, -120.0)
+    frames = np.lib.stride_tricks.sliding_window_view(
+        np.asarray(x, dtype=np.float64), win)[::hop][:n]
+    return 20.0 * np.log10(np.sqrt(np.mean(frames * frames, axis=1)) + 1e-12)
+
+
+def trim_edge_silence(x, sr=None, keep_head=0.02, keep_tail=0.03, thresh_db=32.0):
+    """裁掉首尾静音段（各留几十毫秒边），为「按真实采集窗口重新补边」做准备。
+
+    TTS 输出的首尾静音带着 -34 dB 左右的底噪，而真实录音的预录段几乎是
+    数字零；这段差异跟着整句 CMVN 一起进模型，是 sim-real 偏移的来源之一。
+    """
+    sr = int(sr or config.SAMPLE_RATE)
+    x = np.asarray(x, dtype=np.float32)
+    win, hop = max(8, int(0.025 * sr)), max(1, int(0.010 * sr))
+    db = _frame_db(x, win, hop)
+    active = np.where(db > float(np.max(db)) - float(thresh_db))[0]
+    if active.size == 0:
+        return x
+    a = max(0, int(active[0]) * hop - int(keep_head * sr))
+    b = min(len(x), int(active[-1]) * hop + win + int(keep_tail * sr))
+    return x[a:b]
+
+
+def add_capture_padding(x, rng, sr=None, pre_roll=(0.16, 0.26), tail=(0.0, 0.18),
+                        floor_db=-74.0):
+    """按真实采集窗口补「预录 + 尾窗」静音，静音里带极低电平底噪。
+
+    实测真实数据：前静音 0.20 s（p10 0.19 / p90 0.24，来自采集脚本的 250 ms
+    预录），静音段电平比语音帧中位低约 70 dB；TTS 数据前静音只有 0.01 s，
+    底噪只低 34 dB。这段预录会同时改变有效帧数和整句 CMVN，是 sim-real
+    差异里最稳定的一个。底噪电平以「语音帧典型电平」为基准，而不是整句 RMS
+    （RMS 里混了大量静音，会算低 ~10 dB）。
+    """
+    sr = int(sr or config.SAMPLE_RATE)
+    x = np.asarray(x, dtype=np.float32)
+    win, hop = max(8, int(0.025 * sr)), max(1, int(0.010 * sr))
+    speech_db = float(np.percentile(_frame_db(x, win, hop), 50))
+    ref = max(10.0 ** ((speech_db + float(floor_db)) / 20.0), 1e-6)
+
+    def quiet(n):
+        if n <= 0:
+            return np.zeros(0, dtype=np.float32)
+        return (rng.standard_normal(n) * ref).astype(np.float32)
+
+    head = int(rng.uniform(*pre_roll) * sr)
+    return np.concatenate([quiet(head), x, quiet(int(rng.uniform(*tail) * sr))])
 
 
 def time_stretch(x, factor):

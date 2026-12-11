@@ -213,12 +213,18 @@ def run(args):
 
             dst_wav = os.path.join(out_dir, "wav", rel.replace("/", os.sep))
             reused = False
+            src_rate = None
             if os.path.exists(dst_wav) and not args.overwrite:
-                reused = True
-                duration = audio_io.check_canonical_wav(
-                    dst_wav, sample_rate=target)["duration"]
-                src_rate = None
-            else:
+                try:
+                    duration = audio_io.check_canonical_wav(
+                        dst_wav, sample_rate=target)["duration"]
+                    reused = True
+                except Exception:
+                    # 旧产物是 0 字节 / 被截断（文件系统或中断写入留下的空壳）：
+                    # 直接重新转换，不能当成「已存在就复用」，否则这批文件会被
+                    # 逐条判为 failed 而永远不会被修复。
+                    pass
+            if not reused:
                 src_rate, duration = convert_one(src_wav, dst_wav, target)
                 source_rates[src_rate] += 1
 

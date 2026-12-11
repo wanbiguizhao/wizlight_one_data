@@ -171,13 +171,25 @@ def _make_babble(rng, duration):
 
 
 def ensure_negatives(out_dir, count, rng, reuse=True):
-    """生成/复用负样本 wav，返回 [{audio_path, text, kind}]。"""
+    """生成/复用负样本 wav，返回 [{audio_path, text, kind}]。
+
+    复用前要逐条校验文件本身：清单（negatives.csv）在、wav 却是 0 字节或
+    被截断时，直接复用等于把负样本整批丢光（probe 阶段会全部跳过），
+    所以这里发现任何一条不可用就整批重新生成。
+    """
     neg_dir = os.path.join(out_dir, "negatives")
     manifest = os.path.join(neg_dir, "negatives.csv")
     if reuse and os.path.exists(manifest):
         rows = common.read_csv(manifest)
         if len(rows) >= count:
-            return rows[:count]
+            broken = 0
+            for r in rows[:count]:
+                ok, _ = probe_audio(os.path.join(neg_dir, r["audio_path"]))
+                if not ok:
+                    broken += 1
+            if broken == 0:
+                return rows[:count]
+            print(f"  [负样本] 清单里有 {broken} 个文件不可用，整批重新生成")
 
     os.makedirs(neg_dir, exist_ok=True)
     kinds = ["white", "pink", "silence", "babble"]
@@ -218,28 +230,75 @@ def _aug_rng(seed, seed_key, aug_idx):
     return np.random.default_rng([int(seed), int(seed_key), int(aug_idx)])
 
 
+def _channel_freqs():
+    """Mel 滤波器的中心频率（Hz），用来把 40 维 LTAS 曲线映射到连续频点。"""
+    _, center, _ = features.mel_bin_table()
+    return center * config.SAMPLE_RATE / float(config.FEATURE["n_fft"])
+
+
+def channel_eq(wav, rng):
+    """按实测的真实麦克风 LTAS 倾斜改频响，带整体缩放 + 逐带抖动。"""
+    cfg = config.CHANNEL
+    base = np.asarray(cfg["ltas_db"], dtype=np.float64)
+    curve = base * float(rng.uniform(*cfg["ltas_scale"]))
+    curve += rng.normal(0.0, cfg["ltas_jitter_db"], size=curve.size)
+    # 再造一条宽带倾斜（低频 <-> 高频此消彼长），覆盖不同摆位
+    tilt = float(rng.uniform(-cfg["ltas_tilt_db"], cfg["ltas_tilt_db"]))
+    ramp = np.linspace(-1.0, 1.0, curve.size)
+    curve += tilt * ramp
+    return audio_io.apply_spectral_eq(wav, _channel_freqs(), curve)
+
+
+def capture_sim(wav, rng):
+    """模拟真实采集链路：裁掉 TTS 首尾静音 -> 低电平预录 + 尾窗 -> 频响修正。"""
+    cfg = config.CHANNEL
+    wav = audio_io.trim_edge_silence(wav)
+    wav = audio_io.add_capture_padding(
+        wav, rng,
+        pre_roll=cfg["pre_roll_sec"],
+        tail=cfg["tail_sec"],
+        floor_db=cfg["silence_floor_db"],
+    )
+    return channel_eq(wav, rng)
+
+
 def augment_wave(wav, rng):
-    """四种增强随机选一种；每条训练样本可重复调用多次得到多个增强副本。"""
-    kind = int(rng.integers(0, 4))
-    if kind == 0:      # 加噪
+    """波形域增强，六选一；每条训练样本可重复调用多次得到多个增强副本。
+
+    0 加噪  1 混响  2 音量  3 变速 —— 与信道无关的老增广，负责泛化；
+    4 频响  5 采集链路 —— 针对实测的 sim-real 差异（LTAS 倾斜 / 预录静音），
+    负责把合成数据的分布拉到真实麦克风那一侧。
+    """
+    cfg = config.CHANNEL
+    kind = int(rng.integers(0, 6))
+    if kind == 0:      # 加噪（白噪/粉噪，真实底噪很干净，不低于 12 dB）
         noise = audio_io.synth_noise(
-            "white", len(wav) / config.SAMPLE_RATE,
+            "white" if rng.random() < 0.5 else "pink",
+            len(wav) / config.SAMPLE_RATE,
             seed=int(rng.integers(0, 10 ** 6)),
         )
-        return audio_io.mix_at_snr(wav, noise, snr_db=float(rng.uniform(8.0, 20.0)))
-    if kind == 1:      # 混响
-        return audio_io.add_reverb(
+        return audio_io.mix_at_snr(wav, noise, snr_db=float(rng.uniform(*cfg["noise_snr_db"])))
+    if kind == 1:      # 混响（DRR 参数化）
+        return audio_io.add_room_reverb(
             wav, rng,
             sr=config.SAMPLE_RATE,
-            rt60=float(rng.uniform(0.15, 0.45)),
-            wet=float(rng.uniform(0.15, 0.40)),
+            rt60=float(rng.uniform(*cfg["rt60_sec"])),
+            drr_db=float(rng.uniform(*cfg["drr_db"])),
         )
     if kind == 2:      # 音量
         gain_db = float(rng.uniform(-6.0, 6.0))
         return audio_io.peak_normalize(wav * (10.0 ** (gain_db / 20.0)), 0.95)
-    # 变速
-    factor = float(rng.uniform(0.9, 1.1))
-    return audio_io.time_stretch(wav, factor)
+    if kind == 3:      # 变速
+        factor = float(rng.uniform(0.9, 1.1))
+        return audio_io.time_stretch(wav, factor)
+    if kind == 4:      # 麦克风频响 + 混响（真实录音的主要差异）
+        return audio_io.add_room_reverb(
+            channel_eq(wav, rng), rng,
+            sr=config.SAMPLE_RATE,
+            rt60=float(rng.uniform(*cfg["rt60_sec"])),
+            drr_db=float(rng.uniform(*cfg["drr_db"])),
+        )
+    return capture_sim(wav, rng)   # 采集窗口 + 频响
 
 
 def _load_wave(path):
@@ -511,7 +570,9 @@ def run(args):
         "augment": {
             "per_sample": args.aug,
             "domain": "waveform",
-            "types": ["noise", "reverb", "gain", "time_stretch"],
+            "types": ["noise", "reverb_drr", "gain", "time_stretch",
+                      "channel_eq", "capture_sim"],
+            "channel": config.CHANNEL,
         },
         "negatives": {
             "count": len(neg_rows),
