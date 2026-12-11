@@ -1102,6 +1102,8 @@ def build_parser():
                    help="允许退化为 surrogate（仅链路自检，结果无意义）")
     p.add_argument("--ignore-meta", action="store_true",
                    help="忽略 model_meta.json 特征参数校验")
+    p.add_argument("--cmvn", choices=("global", "frame", "band"), default="",
+                   help="覆盖 config.FEATURE['cmvn']，必须与训练时一致")
     p.add_argument("--thr-room", type=float, default=config.THRESHOLDS["room"])
     p.add_argument("--thr-action", type=float, default=config.THRESHOLDS["action"])
     p.add_argument("--thr-param", type=float, default=config.THRESHOLDS["param"])
@@ -1158,6 +1160,8 @@ def main(argv=None):
         pass
 
     args = build_parser().parse_args(argv)
+    if getattr(args, "cmvn", ""):
+        config.FEATURE["cmvn"] = args.cmvn
 
     if args.list_devices:
         return list_devices()

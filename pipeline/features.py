@@ -127,7 +127,7 @@ def fbank(wav, cfg=None):
 
 
 def cmvn_mode(cfg=None):
-    """归一化粒度：global（全体共享标量，默认）或 band（逐 Mel 维）。"""
+    """归一化粒度：global（标量，默认）、frame（逐帧减跨带均值）、band（逐 Mel 维）。"""
     cfg = cfg or config.FEATURE
     return str(cfg.get("cmvn", "global")).lower()
 
@@ -151,11 +151,22 @@ def cmvn_stats(feat, cfg=None):
 def cmvn_normalize(feat, cfg=None):
     """log-Mel -> (归一化特征, 该句的静音填充值)。
 
-    填充值在 band 模式下是 [F] 向量（每个 Mel 维的静音取值不同），
-    global 模式下是标量；两者都满足「先补静音帧、再做 CMVN」的等价性。
+    frame 模式先做「每帧减该帧跨频带均值」，其余两种按整句统计：
+      填充值在 band 模式下是 [F] 向量，global/frame 模式下是标量，
+      都满足「先补静音帧、再做归一化」的等价性。
     """
     cfg = cfg or config.FEATURE
     feat = np.asarray(feat, dtype=np.float32)
+    mode = cmvn_mode(cfg)
+    if mode == "frame":
+        # 只去掉「这一帧的整体电平」——麦克风增益、说话距离、AEC 残留都在这里，
+        # 而跨频带的电平差（频谱包络/共振峰）原样保留。这与 band 模式有本质区别：
+        # band 减的是每个频带的时间均值，会把包络整条抹平（实测 test 0.92→0.67）。
+        centered = feat - feat.mean(axis=1, keepdims=True)
+        scale = np.float32(centered.std()) + np.float32(cfg["cmvn_eps"])
+        normed = (centered / scale).astype(np.float32)
+        # 纯静音帧（40 维都贴 log_eps）归一化后正好是全 0，所以补 0 等价于补静音
+        return normed, np.float32(0.0)
     mean, std = cmvn_stats(feat, cfg)
     scale = std + np.float32(cfg["cmvn_eps"])
     normed = ((feat - mean) / scale).astype(np.float32)

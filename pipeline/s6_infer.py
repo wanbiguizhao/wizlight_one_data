@@ -726,12 +726,16 @@ def build_parser():
                    help="测试时增强份数：1=原句；2=原句+慢4%%；3=原句+慢4%%+快4%%，"
                         "三份概率平均（代价是算力 ×N）。真实录音上实测联合准确率"
                         "从 0.58 提到 0.78，代价 3 倍推理开销。")
+    p.add_argument("--cmvn", choices=("global", "frame", "band"), default="",
+                   help="覆盖 config.FEATURE['cmvn']，必须与训练时一致")
     return p
 
 
 def main(argv=None):
     common.setup_console()
     args = build_parser().parse_args(argv)
+    if getattr(args, "cmvn", ""):
+        config.FEATURE["cmvn"] = args.cmvn
     args.output_blobs = [b.strip() for b in args.output_blobs.split(",") if b.strip()]
     if args.output_blobs and len(args.output_blobs) != 3:
         raise SystemExit("--output-blobs 必须是三个 blob 名（或直接留空，从 param 自动反读）")

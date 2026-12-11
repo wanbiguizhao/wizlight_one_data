@@ -448,8 +448,12 @@ def train(args):
     ]
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
     scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(
-        optimizer, mode="max", factor=0.5, patience=3, min_lr=1e-5,
+        optimizer, mode="max", factor=0.5, patience=max(0, int(args.sched_patience)),
+        min_lr=1e-5,
     )
+    warmup_epochs = max(0, int(math.ceil(float(args.lr_warmup))))
+    if warmup_epochs:
+        print(f"  线性 warmup：前 {warmup_epochs} 轮升到 {args.lr:.2e}，期间不降 lr、不判早停")
 
     best_acc = -1.0
     best_epoch = -1
@@ -458,6 +462,13 @@ def train(args):
     t0 = time.time()
 
     for epoch in range(1, args.epochs + 1):
+        # 线性 warmup：按轮粒度缩放 lr，warmup 期间不降 lr、也不参与 best/早停判定，
+        # 否则前几轮低 lr 的低分会被当成「不提升」，把降 lr 和早停都触发掉。
+        in_warmup = warmup_epochs > 0 and epoch <= warmup_epochs
+        if in_warmup:
+            for group in optimizer.param_groups:
+                group["lr"] = args.lr * (epoch / float(warmup_epochs))
+
         model.train()
         loss_sum = 0.0
         seen = 0
@@ -479,7 +490,8 @@ def train(args):
         if args.precise_bn:
             precise_bn(model, train_loader, device)
         val = evaluate(model, val_loader, device, criterions=criterions)
-        scheduler.step(val["joint_valid_acc"])
+        if not in_warmup:
+            scheduler.step(val["joint_valid_acc"])
         lr = optimizer.param_groups[0]["lr"]
         log_rows.append({
             "epoch": epoch,
@@ -499,6 +511,9 @@ def train(args):
             f"par={val['param_acc']:.3f} lr={lr:.2e}"
         )
 
+        if in_warmup:
+            continue
+
         if val["joint_valid_acc"] > best_acc + 1e-6:
             best_acc = val["joint_valid_acc"]
             best_epoch = epoch
@@ -511,6 +526,11 @@ def train(args):
                 break
 
     common.write_csv(os.path.join(out_dir, "train_log.csv"), log_rows)
+
+    if best_epoch < 0:
+        # warmup 期长于总轮数时没有任何一轮参与 best 判定，兜底存最后一轮
+        torch.save(model.state_dict(), os.path.join(out_dir, "best_model.pth"))
+        best_epoch = args.epochs
 
     # 用最佳权重评估测试集并导出 TorchScript
     model.load_state_dict(torch.load(os.path.join(out_dir, "best_model.pth"),
@@ -619,6 +639,12 @@ def build_parser():
     p.add_argument("--num-workers", type=int, default=config.TRAIN["num_workers"])
     p.add_argument("--device", default="auto")
     p.add_argument("--seed", type=int, default=config.TRAIN["seed"])
+    p.add_argument("--cmvn", choices=("global", "frame", "band"), default="",
+                   help="覆盖 config.FEATURE['cmvn']，必须与 s2 建库时一致")
+    p.add_argument("--lr-warmup", type=float, default=config.TRAIN["lr_warmup"],
+                   help="前 N 轮线性 warmup（轮，可为小数），0 关闭")
+    p.add_argument("--sched-patience", type=int, default=config.TRAIN["sched_patience"],
+                   help="val 连续 patience+1 轮不提升就降 lr（默认 1，即连坏 2 轮）")
     p.add_argument("--check", action="store_true", help="只做前置自检，不训练")
     p.add_argument("--fixed-length", action="store_true",
                    help=f"回到老行为：每条都补齐到 {config.FEATURE['max_frames']} 帧再训练（默认按有效帧裁剪）")
@@ -639,6 +665,8 @@ def build_parser():
 def main(argv=None):
     common.setup_console()
     args = build_parser().parse_args(argv)
+    if getattr(args, "cmvn", ""):
+        config.FEATURE["cmvn"] = args.cmvn
     return check(args) if args.check else train(args)
 
 

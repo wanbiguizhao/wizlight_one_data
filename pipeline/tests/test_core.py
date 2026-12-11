@@ -259,6 +259,29 @@ class TestFeatures(unittest.TestCase):
         self.assertEqual(padded.shape, (20, cfg["n_mels"]))
         np.testing.assert_allclose(padded[10:], np.tile(pad, (10, 1)), rtol=1e-6)
 
+    def test_frame_cmvn_keeps_spectral_envelope(self):
+        """frame 模式：只减每帧跨带均值，跨带电平差（包络）保留；静音帧归一化后为 0。"""
+        import math
+
+        cfg = dict(config.FEATURE)
+        cfg["cmvn"] = "frame"
+        self.assertEqual(features.cmvn_mode(cfg), "frame")
+
+        wav = audio_io.synth_speech("把客厅的灯调亮", seed=13)
+        raw = features.fbank(wav, cfg)
+        normed, pad = features.cmvn_normalize(raw, cfg)
+
+        self.assertEqual(normed.shape, raw.shape)
+        self.assertEqual(float(pad), 0.0)
+        # 每帧跨带均值被减到 0
+        np.testing.assert_allclose(normed.mean(axis=1), 0.0, atol=1e-5)
+        # 包络不能被抹平：保留跨带差异（band 模式在这里会变成每带时间均值 0）
+        self.assertGreater(float(normed.std(axis=1).mean()), 0.5)
+        # 静音帧（40 维都贴 log_eps）归一化后正好是全 0，补 0 即等价于补静音
+        silence = np.full((3, raw.shape[1]), math.log(cfg["log_eps"]), dtype=np.float32)
+        silence_normed, _ = features.cmvn_normalize(silence, cfg)
+        np.testing.assert_allclose(silence_normed, 0.0, atol=1e-6)
+
     def test_global_cmvn_still_supported(self):
         """global 模式保留兼容：静音填充值是标量。"""
         cfg = dict(config.FEATURE)

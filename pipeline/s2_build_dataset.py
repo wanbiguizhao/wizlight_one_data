@@ -694,6 +694,8 @@ def build_parser():
     p.add_argument("--calib", type=int, default=config.SPLIT["calib"])
     p.add_argument("--max-samples", type=int, default=0, help="只取前 N 条正样本（调试用）")
     p.add_argument("--seed", type=int, default=config.SPLIT["seed"])
+    p.add_argument("--cmvn", choices=("global", "frame", "band"), default="",
+                   help="覆盖 config.FEATURE['cmvn']，留空沿用 config（会写进 meta）")
     p.add_argument("--regenerate-negatives", action="store_true")
     p.add_argument("--strict", action="store_true",
                    help="遇到损坏/截断的 wav 立即失败；默认跳过并记录到 skipped.csv")
@@ -703,6 +705,8 @@ def build_parser():
 def main(argv=None):
     common.setup_console()
     args = build_parser().parse_args(argv)
+    if getattr(args, "cmvn", ""):
+        config.FEATURE["cmvn"] = args.cmvn
     return run(args)
 
 
