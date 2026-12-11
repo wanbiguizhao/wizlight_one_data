@@ -20,6 +20,7 @@
 import json
 import os
 import sys
+import collections
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -163,6 +164,32 @@ def main():
     joint = sum(1 for it in items
                 if all(it["probs"][h].argmax() == it["gt"][h] for h in range(3)))
     print(f"  三头联合 {joint}/{n} = {joint / n:.3f}")
+
+    # 分组统计：房间头是最容易在真实域塌的一头，按房间拆开才能看出是
+    # 「某个房间整体不行」还是「均匀噪声」——两组结论对应的修法完全不同。
+    print("\n按房间分组（房间头 argmax，不含干扰句）")
+    by_room = collections.defaultdict(list)
+    for it in items:
+        if int(it["gt"][0]) != INVALID[0]:
+            by_room[int(it["gt"][0])].append(it)
+    for rid in sorted(by_room):
+        grp = by_room[rid]
+        hit = sum(1 for it in grp if it["probs"][0].argmax() == it["gt"][0])
+        joint_g = sum(1 for it in grp
+                      if all(it["probs"][h].argmax() == it["gt"][h] for h in range(3)))
+        name = slots.ROOM_TEXT_BY_ID[rid] if rid < len(slots.ROOM_TEXT_BY_ID) else f"#{rid}"
+        print(f"  {name:<4} {hit:>3}/{len(grp):<3} = {hit / len(grp):.3f}"
+              f"   三头全对 {joint_g}/{len(grp)}")
+    print("\n按操作分组（操作头 argmax，不含干扰句）")
+    by_act = collections.defaultdict(list)
+    for it in items:
+        if int(it["gt"][1]) != INVALID[1]:
+            by_act[int(it["gt"][1])].append(it)
+    for aid in sorted(by_act):
+        grp = by_act[aid]
+        hit = sum(1 for it in grp if it["probs"][1].argmax() == it["gt"][1])
+        name = slots.ACTION_TEXT_BY_ID[aid] if aid < len(slots.ACTION_TEXT_BY_ID) else f"#{aid}"
+        print(f"  {name:<6} {hit:>3}/{len(grp):<3} = {hit / len(grp):.3f}")
 
     correct_conf, wrong_conf = [], []
     for it in items:
