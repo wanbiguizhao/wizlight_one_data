@@ -172,9 +172,14 @@ MODEL = {
     # mean_energy_max = 再加一路时间维最大值：慢速/小声时动作词靠清辅音瞬态区分，
     #                   mean 池化会把短瞬态稀释掉（实测 spd_slow 房间 0.97 / 操作 0.71），
     #                   全局 max 是 ncnn 已有算子，参数量只多 c4*embed_dim
+    #                   ❌ 已否决：合成 0.913→0.919（vol_soft +4.6、spd_slow +1.8），
+    #                   但真实麦克风三头联合 0.767→0.667，房间头 0.817→0.717，
+    #                   11 条房间错误里 9 条被吸成「走廊」——max 放大了真实录音里
+    #                   最响那一帧的信道残差，把 Room 赖以判别的频谱包络盖掉了。
+    #                   保留分支作对照开关，默认不要打开。
     # mean_std    = 均值 + 标准差（有 sqrt/clamp，int8 会退回 fp32 子图，仅对拍用）
     # mean        = 只拼全局均值（v1 行为，丢能量离散度）
-    "pool": "mean_energy_max",
+    "pool": "mean_energy",
     "loss_weights": (1.0, 1.0, 1.0),   # room / action / param
     "label_smoothing": 0.05,
 }
@@ -241,9 +246,14 @@ def input_shape():
 
 
 def pool_feature_dim():
-    """池化层输出维度：非 mean 模式要拼两段（均值 + 能量/标准差）。"""
+    """池化层输出维度：mean 只拼均值，mean_energy* 拼两路以上。"""
     c4 = MODEL["channels"][-1]
-    return c4 * (1 if MODEL.get("pool") == "mean" else 2)
+    mode = MODEL.get("pool", "mean_energy")
+    if mode == "mean":
+        return c4
+    if mode == "mean_energy_max":
+        return c4 * 3
+    return c4 * 2
 
 
 def ensure_build_dirs():
