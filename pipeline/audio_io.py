@@ -341,6 +341,31 @@ def add_capture_padding(x, rng, sr=None, pre_roll=(0.16, 0.26), tail=(0.0, 0.18)
     return np.concatenate([quiet(head), x, quiet(int(rng.uniform(*tail) * sr))])
 
 
+def insert_pauses(x, rng, sr=None, count=(1, 2), dur=(0.06, 0.30), floor_db=-74.0):
+    """在人声内部随机插入 1~2 段短静音，模拟真实说话时的换气/断句。
+
+    实测真实录音：「打开餐厅的灯」中间有 0.58 s 停顿、有声占比只有 75%，
+    而 TTS 数据是连贯一口气念完。整句 CMVN + mean/energy 池化对这段静音
+    很敏感，模型会把「带停顿」当成本句能量分布发生了变化。
+    """
+    sr = int(sr or config.SAMPLE_RATE)
+    x = np.asarray(x, dtype=np.float32)
+    win, hop = max(8, int(0.025 * sr)), max(1, int(0.010 * sr))
+    db = _frame_db(x, win, hop)
+    active = np.where(db > float(np.percentile(db, 95)) - 25.0)[0]
+    if active.size < 4:
+        return x
+    ref = max(10.0 ** ((float(np.percentile(db, 50)) + float(floor_db)) / 20.0), 1e-6)
+    out = x
+    for _ in range(int(rng.integers(int(count[0]), int(count[1]) + 1))):
+        pos = int(rng.integers(int(active[0]) + 1, int(active[-1]))) * hop
+        pos = max(1, min(len(out) - 1, pos))
+        n = max(1, int(rng.uniform(*dur) * sr))
+        gap = (rng.standard_normal(n) * ref).astype(np.float32)
+        out = np.concatenate([out[:pos], gap, out[pos:]])
+    return out
+
+
 def time_stretch(x, factor):
     """变速（会同时变调）。factor>1 变快、时长变短。"""
     factor = float(factor)

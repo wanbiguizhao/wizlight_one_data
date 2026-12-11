@@ -262,15 +262,17 @@ def capture_sim(wav, rng):
     return channel_eq(wav, rng)
 
 
-def augment_wave(wav, rng):
-    """波形域增强，六选一；每条训练样本可重复调用多次得到多个增强副本。
+def augment_wave(wav, rng, kind=None):
+    """波形域增强，七选一；每条训练样本可重复调用多次得到多个增强副本。
 
     0 加噪  1 混响  2 音量  3 变速 —— 与信道无关的老增广，负责泛化；
-    4 频响  5 采集链路 —— 针对实测的 sim-real 差异（LTAS 倾斜 / 预录静音），
-    负责把合成数据的分布拉到真实麦克风那一侧。
+    4 频响  5 采集链路 —— 针对实测的 sim-real 差异（LTAS 倾斜 / 预录静音）；
+    6 句中停顿 —— 针对真实说话带换气/断句（实测「打开餐厅的灯」中有 0.58 s），
+    这一类只给短句的额外副本用，所以允许调用方指定 kind。
     """
     cfg = config.CHANNEL
-    kind = int(rng.integers(0, 6))
+    if kind is None:
+        kind = int(rng.integers(0, 7))
     if kind == 0:      # 加噪（白噪/粉噪，真实底噪很干净，不低于 12 dB）
         noise = audio_io.synth_noise(
             "white" if rng.random() < 0.5 else "pink",
@@ -288,8 +290,8 @@ def augment_wave(wav, rng):
     if kind == 2:      # 音量
         gain_db = float(rng.uniform(-6.0, 6.0))
         return audio_io.peak_normalize(wav * (10.0 ** (gain_db / 20.0)), 0.95)
-    if kind == 3:      # 变速
-        factor = float(rng.uniform(0.9, 1.1))
+    if kind == 3:      # 变速（真实语速比合成慢约 20%）
+        factor = float(rng.uniform(*cfg["stretch"]))
         return audio_io.time_stretch(wav, factor)
     if kind == 4:      # 麦克风频响 + 混响（真实录音的主要差异）
         return audio_io.add_room_reverb(
@@ -298,6 +300,9 @@ def augment_wave(wav, rng):
             rt60=float(rng.uniform(*cfg["rt60_sec"])),
             drr_db=float(rng.uniform(*cfg["drr_db"])),
         )
+    if kind == 6:      # 句中停顿 + 采集链路（真实短句最常见的形态）
+        return capture_sim(
+            audio_io.insert_pauses(wav, rng, dur=cfg["pause_sec"]), rng)
     return capture_sim(wav, rng)   # 采集窗口 + 频响
 
 
@@ -354,12 +359,13 @@ def run(args):
         if args.strict:
             raise SystemExit(f"音频损坏（--strict）: {rel} | {reason}")
 
-    def push_item(split, wav_path, label, meta, aug_idx, seed_key):
+    def push_item(split, wav_path, label, meta, aug_idx, seed_key, kind=None):
         plan[split].append({
             "wav_path": wav_path,
             "label": (int(label[0]), int(label[1]), int(label[2])),
             "aug_idx": int(aug_idx),
             "seed_key": int(seed_key),
+            "kind": kind,
             "meta": meta,
         })
 
@@ -384,6 +390,15 @@ def run(args):
             for k in range(args.aug):
                 push_item(split, wav_path, label,
                           dict(base_meta, aug_idx=k + 1), k + 1, i)
+        # 短句补偿：真实「打开X的灯」只有 1.3~1.8 s，样本最容易被长句稀释，
+        # 这里额外造几份「带停顿」和「放慢」的副本，强制覆盖真实的说话方式。
+        if split == "train" and args.short_aug > 0:
+            duration = audio_io.inspect_wav(wav_path)["duration"]
+            if duration < args.short_sec:
+                for k in range(args.short_aug):
+                    idx = args.aug + k + 1
+                    push_item(split, wav_path, label, dict(base_meta, aug_idx=idx),
+                              idx, i, kind=6 if k % 2 == 0 else 3)
         if (i + 1) % 200 == 0:
             print(f"  正样本排计划 {i + 1}/{len(rows)}"
                   f"（可用 {valid_added}，跳过 {len(skipped)}）")
@@ -461,7 +476,8 @@ def run(args):
                 wav = _load_wave(it["wav_path"])
                 if it["aug_idx"] > 0:
                     wav = augment_wave(
-                        wav, _aug_rng(args.seed, it["seed_key"], it["aug_idx"]))
+                        wav, _aug_rng(args.seed, it["seed_key"], it["aug_idx"]),
+                        kind=it.get("kind"))
                 feat, n_valid, pad_value = features.extract_fixed_with_len(wav)
                 if not np.isfinite(feat).all():
                     raise ValueError("特征含 NaN/Inf")
@@ -571,7 +587,9 @@ def run(args):
             "per_sample": args.aug,
             "domain": "waveform",
             "types": ["noise", "reverb_drr", "gain", "time_stretch",
-                      "channel_eq", "capture_sim"],
+                      "channel_eq", "capture_sim", "pause"],
+            "short": {"sec": args.short_sec, "extra": args.short_aug,
+                      "kinds": ["pause", "time_stretch"]},
             "channel": config.CHANNEL,
         },
         "negatives": {
@@ -635,6 +653,10 @@ def build_parser():
     p.add_argument("--out", default=config.S2_OUT)
     p.add_argument("--aug", type=int, default=config.SPLIT["aug_per_sample"],
                    help="训练集每条样本的增强副本数，0=关闭")
+    p.add_argument("--short-sec", type=float, default=config.SPLIT["short_sec"],
+                   help="短于该时长(秒)的样本额外多做增强，0=关闭短句补偿")
+    p.add_argument("--short-aug", type=int, default=config.SPLIT["short_aug"],
+                   help="短句额外增强副本数（强制用「句中停顿 / 放慢」两类）")
     p.add_argument("--neg-ratio", type=float, default=config.SPLIT["neg_ratio"])
     p.add_argument("--calib", type=int, default=config.SPLIT["calib"])
     p.add_argument("--max-samples", type=int, default=0, help="只取前 N 条正样本（调试用）")
