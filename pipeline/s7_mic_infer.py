@@ -1080,6 +1080,8 @@ def build_parser():
                    help="只录音落盘、不加载模型也不推理（需配合 --script 使用）")
     p.add_argument("--manual-stop", action="store_true",
                    help="手动结束录音：按回车开始，说完按 0 结束（0 不用回车）")
+    p.add_argument("--repeat", type=int, default=1,
+                   help="每句脚本重复录几遍（做真实域统计时建议 3，别名会写成 utt_序号）")
 
     # ---- 模型（与技能6 同名同义）----------------------------------------
     p.add_argument("--model-dir", default=config.S3_OUT,

@@ -232,92 +232,105 @@ def run_script_session(args, backend, desc, source, thresholds, script, max_ms):
     print(f"[脚本] {len(script)} 句 | 噪声底 {noise_db:.1f} dBFS | "
           f"触发阈值 {thr:.1f} dBFS | 落盘 {out_dir}")
 
+    repeat = max(1, int(getattr(args, "repeat", 1)))
+    expect = len(script) * repeat
+    missed = 0
+
     try:
         for i, label in enumerate(script, 1):
-            print(f"\n▶ 第 {i}/{len(script)} 句，请说：「{label}」", flush=True)
-            try:
-                if manual:
-                    input("  按回车开始，说完按 0 结束（0 不用回车）...")
+            for take in range(1, repeat + 1):
+                index = (i - 1) * repeat + take
+                if repeat > 1:
+                    print(f"\n▶ 第 {i}/{len(script)} 句 · 第 {take}/{repeat} 遍，"
+                          f"请说：「{label}」", flush=True)
                 else:
-                    input("  按回车开始录音（说完停顿一下会自动结束）...")
-            except EOFError:
-                break
+                    print(f"\n▶ 第 {i}/{len(script)} 句，请说：「{label}」", flush=True)
+                try:
+                    if manual:
+                        input("  按回车开始，说完按 0 结束（0 不用回车）...")
+                    else:
+                        input("  按回车开始录音（说完停顿一下会自动结束）...")
+                except EOFError:
+                    break
 
-            if manual:
-                audio, cap = capture_manual(
-                    source, max_sec=min(15.0, max_ms / 1000.0 + 10.0),
+                if manual:
+                    audio, cap = capture_manual(
+                        source, max_sec=min(15.0, max_ms / 1000.0 + 10.0),
+                    )
+                else:
+                    audio = capture_once(
+                        source, thr, max_sec=min(4.0, max_ms / 1000.0 + 0.3),
+                        end_silence_ms=args.end_silence_ms,
+                    )
+                    cap = None
+
+                dur = len(audio) / float(source.sr)
+                peak_db = (
+                    20.0 * _np.log10(max(float(_np.abs(audio).max()), 1e-12))
+                    if audio.size else -120.0
                 )
-            else:
-                audio = capture_once(
-                    source, thr, max_sec=min(4.0, max_ms / 1000.0 + 0.3),
-                    end_silence_ms=args.end_silence_ms,
-                )
-                cap = None
+                if dur < 0.3:
+                    missed += 1
+                    print(f"  [跳过] 只有 {dur:.2f}s（峰值 {peak_db:.1f} dBFS），"
+                          f"这一遍作废", flush=True)
+                    continue
 
-            dur = len(audio) / float(source.sr)
-            peak_db = (
-                20.0 * _np.log10(max(float(_np.abs(audio).max()), 1e-12))
-                if audio.size else -120.0
-            )
-            if dur < 0.3:
-                print(f"  [跳过] 只有 {dur:.2f}s（峰值 {peak_db:.1f} dBFS），"
-                      f"这一句重录即可", flush=True)
-                continue
+                if cap is not None:
+                    print(f"  [录制] 时长 {dur:.2f}s | 有声 {cap['speech']:.2f}s | "
+                          f"峰值 {peak_db:.1f} dBFS | 噪声底 {cap['floor_db']:.1f} dBFS",
+                          flush=True)
+                else:
+                    print(f"  [录制] 时长 {dur:.2f}s | 峰值 {peak_db:.1f} dBFS",
+                          flush=True)
 
-            if cap is not None:
-                print(f"  [录制] 时长 {dur:.2f}s | 有声 {cap['speech']:.2f}s | "
-                      f"峰值 {peak_db:.1f} dBFS | 噪声底 {cap['floor_db']:.1f} dBFS",
-                      flush=True)
-            else:
-                print(f"  [录制] 时长 {dur:.2f}s | 峰值 {peak_db:.1f} dBFS",
-                      flush=True)
+                audio = normalize_utterance(audio, args.normalize_peak)
 
-            audio = normalize_utterance(audio, args.normalize_peak)
+                if no_infer:
+                    count += 1
+                    res = {"reason": "no_infer", "audio": f"script:{index}"}
+                    if out_dir:
+                        dump_utterance(out_dir, audio, source.sr, res, index, label)
+                    print(f"  [仅录音] 已保存第 {index} 条「{label}」"
+                          f"（第 {i} 句第 {take} 遍，共 {expect} 条）", flush=True)
+                    if log:
+                        log.write(json.dumps(
+                            {"index": index, "script_index": i, "take": take,
+                             "audio": f"script:{index}",
+                             "label": label, "reason": "no_infer",
+                             "dur": round(dur, 3), "peak_db": round(peak_db, 2),
+                             "manual": manual},
+                            ensure_ascii=False,
+                        ) + "\n")
+                        log.flush()
+                    continue
 
-            if no_infer:
+                t0 = _t.perf_counter()
+                try:
+                    res = infer_utterance(backend, audio, source.sr, thresholds, args.topk)
+                except Exception as exc:
+                    failed += 1
+                    print(f"  推理失败: {exc}", flush=True)
+                    continue
+                latency = (_t.perf_counter() - t0) * 1000.0
+                latencies.append(latency)
+                confs.append(float(res.get("confidence") or 0.0))
                 count += 1
-                res = {"reason": "no_infer", "audio": f"script:{i}"}
+                res["audio"] = f"script:{index}"
+                res["label"] = label
                 if out_dir:
-                    dump_utterance(out_dir, audio, source.sr, res, i, label)
-                print(f"  [仅录音] 已保存第 {i} 句「{label}」", flush=True)
+                    dump_utterance(out_dir, audio, source.sr, res, index, label)
+                print("  " + format_result(res, index, latency,
+                                           show_topk=args.show_topk), flush=True)
+                if res["valid"]:
+                    ok += 1
+                else:
+                    rejected += 1
                 if log:
-                    log.write(json.dumps(
-                        {"index": i, "audio": f"script:{i}",
-                         "label": label, "reason": "no_infer",
-                         "dur": round(dur, 3), "peak_db": round(peak_db, 2),
-                         "manual": manual},
-                        ensure_ascii=False,
-                    ) + "\n")
+                    log.write(json.dumps(jsonl_record(
+                        res, index, latency, "script",
+                        {"sr": source.sr, "backend_desc": desc},
+                    ), ensure_ascii=False) + "\n")
                     log.flush()
-                continue
-
-            t0 = _t.perf_counter()
-            try:
-                res = infer_utterance(backend, audio, source.sr, thresholds, args.topk)
-            except Exception as exc:
-                failed += 1
-                print(f"  推理失败: {exc}", flush=True)
-                continue
-            latency = (_t.perf_counter() - t0) * 1000.0
-            latencies.append(latency)
-            confs.append(float(res.get("confidence") or 0.0))
-            count += 1
-            res["audio"] = f"script:{i}"
-            res["label"] = label
-            if out_dir:
-                dump_utterance(out_dir, audio, source.sr, res, i, label)
-            print("  " + format_result(res, i, latency,
-                                       show_topk=args.show_topk), flush=True)
-            if res["valid"]:
-                ok += 1
-            else:
-                rejected += 1
-            if log:
-                log.write(json.dumps(jsonl_record(
-                    res, i, latency, "script",
-                    {"sr": source.sr, "backend_desc": desc},
-                ), ensure_ascii=False) + "\n")
-                log.flush()
     except KeyboardInterrupt:
         print("\n[中断] 用户停止", flush=True)
     finally:
@@ -326,7 +339,8 @@ def run_script_session(args, backend, desc, source, thresholds, script, max_ms):
 
     if no_infer:
         print("-" * 78)
-        print(f"本次仅录音：{count} 句已保存到 {out_dir}")
+        print(f"本次仅录音：{count}/{expect} 条已保存到 {out_dir}"
+              + (f"（{missed} 遍作废）" if missed else ""))
     elif confs:
         print("-" * 78)
         print(f"本次: 结果 {count} 句 | 可执行 {ok} | 拒绝 {rejected} | 失败 {failed}")
