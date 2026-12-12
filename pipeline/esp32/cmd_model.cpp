@@ -33,7 +33,7 @@ static ncnn::Net g_net;
 static int g_ready = 0;
 static unsigned int g_last_us = 0;
 
-/* [VC_INPUT_T, VC_INPUT_F] float：576 帧 90 KB。
+/* [VC_INPUT_T, VC_INPUT_F] float：390 帧 61 KB。
  * 这是「窗口上限」的扩容缓冲，实际只用前 frames 帧，不要放任务栈上。 */
 static float g_input_buf[VC_INPUT_T * VC_INPUT_F];
 

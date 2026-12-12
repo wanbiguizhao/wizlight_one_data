@@ -88,7 +88,7 @@ void app_main(void)
 - **按桶对齐帧数**：把有效帧数向上取整到 `VC_INPUT_BUCKET`（默认 32 帧 = 0.32 s）的整数倍，
   多出来的部分补 `s = (log(1e-10) - mean)/(std + 1e-5)` 这个静音值（**不是 0**），
   再把补齐后的 `frames` 传给 `vc_model_infer`，内部按它构造
-  `ncnn::Mat(w=VC_INPUT_F, h=frames)`。`VC_INPUT_T`（默认 576 = 5.76 s）只是缓冲上限。
+  `ncnn::Mat(w=VC_INPUT_F, h=frames)`。`VC_INPUT_T`（默认 390 = 3.9 s）只是缓冲上限。
   为什么必须按桶：池化是 `mean+energy`（对时间长度敏感），训练、PC 验证、端侧必须喂
   **同一个 T**；训练补到 batch 最长、推理不补，会让同一句话落到两套池化特征上。
   0 在 CMVN 域代表「本句平均能量帧」，补 0 会被当成真实声音。
@@ -104,10 +104,10 @@ void app_main(void)
   用 `pnnx` 的日志或 Netron 打开 `.param` 确认，然后重新运行
   `s5_quant_deploy.py --output-blobs 实际名字1,实际名字2,实际名字3`。
 - **栈溢出**：`vc_model_infer` 内有 `VC_INPUT_T × VC_INPUT_F × 4` 字节的静态输入缓冲
-  （默认 576 帧约 90 KB，BSS，不占栈），
+  （默认 390 帧约 61 KB，BSS，不占栈），
   但 ncnn 推理本身仍需栈；主任务栈建议 ≥16 KB，必要时把调用放到独立任务。
-- **想省算力**：`frames` 越小越快（按 32 帧一档，1.5 s 的句子只花满窗约 26% 算力，
-  满窗 576 帧 5.71 M MAC、典型 190 帧 1.88 M）；
+- **想省算力**：`frames` 越小越快（按 32 帧一档，1.5 s 的句子只花满窗约 40% 算力，
+  满窗 390 帧 3.91 M MAC、典型 237 帧 2.39 M）；
   如果还想再省，在 VAD 侧控制最长句（比如 2.5 s 内必须闭合），精度和延迟都会更稳。
 - **参数被结构化解码改写**：`VC_DECODE_STRUCTURED=1` 时，参数只在
   `vc_bind_allowed[action]` 允许的集合（加 INVALID）里选；想回到老行为把它改成 0。

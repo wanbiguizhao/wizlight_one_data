@@ -111,7 +111,7 @@ $rowY = 190
 $rowH = 200
 
 $boxes = @(
-    @{ t='输入';     s1='Fbank 特征';              s2='[1, T, 40]';     s3='T = 32 帧桶对齐，≤ 576';
+    @{ t='输入';     s1='Fbank 特征';              s2='[1, T, 40]';     s3='T = 32 帧桶对齐，≤ 390';
        x=40;   w=190; fill='#E8F1FB'; border='#2F6EB5' },
     @{ t='stem';     s1='Conv 3×3 /2 · BN · ReLU'; s2='24 × 195 × 20';  s3='264 参数 · 0.84 M MAC';
        x=270;  w=230; fill='#FFFFFF'; border='#C3CBD6' },
@@ -169,7 +169,7 @@ $chipW = 290
 $chipH = 84
 $chips = @(
     @{ big='39,570 参数';      sub='int8 权重 42.6 KB';       x=660; y=440 },
-    @{ big='5.71 M MAC';      sub='满窗 576 帧';             x=970; y=440 },
+    @{ big='3.91 M MAC';      sub='满窗 390 帧';             x=970; y=440 },
     @{ big='2.39 M MAC';      sub='典型 237 帧 · 省 38.8%';  x=660; y=540 },
     @{ big='93,600 激活峰值'; sub='fp32 365.6 KB / int8 91.4 KB'; x=970; y=540 }
 )
@@ -202,7 +202,7 @@ Txt '· 端侧 vc_bind_allowed 与训练侧 VALID_BIND 同源' ($panX + 20) 822 
 Box 40 900 1640 120 '#F3F6FA' '#D6DEE8' 12
 Txt '部署链路' 62 918 15 $true $C_MUT
 Txt 'PyTorch → TorchScript → pnnx → ncnn → int8 → ESP32-S3' 62 948 18 $true $C_INK
-Txt 'pnnx 按 576 帧定长导出，ncnn 运行时按 h 重算，端侧只喂到桶的帧数' 62 982 12 $false $C_MUT
+Txt 'pnnx 按 390 帧定长导出，ncnn 运行时按 h 重算，端侧只喂到桶的帧数' 62 982 12 $false $C_MUT
 
 Txt '实测（test 可部署口径 1,677 条）' 1080 918 15 $true $C_MUT
 Txt '三头全对 94.81% · 端到端 90.91%' 1080 948 18 $true '#2E8B57'
