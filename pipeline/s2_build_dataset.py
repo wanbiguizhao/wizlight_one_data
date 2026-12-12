@@ -302,9 +302,9 @@ def augment_wave(wav, rng, kind=None):
     if kind == 2:      # 音量
         gain_db = float(rng.uniform(-6.0, 6.0))
         return audio_io.peak_normalize(wav * (10.0 ** (gain_db / 20.0)), 0.95)
-    if kind == 3:      # 变速（真实语速比合成慢约 20%），保音高
+    if kind == 3:      # 变速（真实语速比合成慢约 20%）
         factor = float(rng.uniform(*cfg["stretch"]))
-        return audio_io.time_stretch_pitch(wav, factor)
+        return audio_io.time_stretch(wav, factor)
     if kind == 4:      # 麦克风频响 + 混响（真实录音的主要差异）
         return audio_io.add_room_reverb(
             channel_eq(wav, rng), rng,

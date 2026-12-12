@@ -180,34 +180,6 @@ class TestAudio(unittest.TestCase):
         self.assertGreater(audio_io.rms(wav), 1e-3)
         self.assertEqual(wav.dtype, np.float32)
 
-    def _dominant_hz(self, x):
-        spec = np.abs(np.fft.rfft(x * np.hanning(len(x))))
-        freqs = np.fft.rfftfreq(len(x), 1.0 / config.SAMPLE_RATE)
-        band = (freqs > 80) & (freqs < 600)
-        return float(freqs[band][int(np.argmax(spec[band]))])
-
-    def test_time_stretch_pitch_keeps_pitch(self):
-        sr = config.SAMPLE_RATE
-        t = np.arange(sr, dtype=np.float32) / sr
-        x = (0.5 * np.sin(2 * np.pi * 220 * t)).astype(np.float32)
-        for factor in (0.8, 1.25):
-            y = audio_io.time_stretch_pitch(x, factor)
-            self.assertAlmostEqual(len(y), int(round(len(x) / factor)), delta=2)
-            # 保音高：基频仍在 220 Hz 附近（重采样版会跑到 220*factor）
-            self.assertAlmostEqual(self._dominant_hz(y), 220.0, delta=8.0)
-            self.assertLess(float(np.max(np.abs(y - y.mean()))), 0.6)
-        # 对照：老的 time_stretch 是变调的
-        y_old = audio_io.time_stretch(x, 0.8)
-        self.assertAlmostEqual(self._dominant_hz(y_old), 176.0, delta=8.0)
-
-    def test_time_stretch_pitch_speech(self):
-        wav = audio_io.synth_speech("把餐厅的灯调暗", seed=5)
-        slow = audio_io.time_stretch_pitch(wav, 0.8)
-        self.assertTrue(np.isfinite(slow).all())
-        self.assertGreater(len(slow), len(wav))
-        # 幅度不应被归一化放大
-        self.assertLessEqual(float(np.max(np.abs(slow))), float(np.max(np.abs(wav))) + 0.05)
-
 
 class TestFeatures(unittest.TestCase):
     def test_shape_and_finiteness(self):

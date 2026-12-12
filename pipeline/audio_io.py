@@ -375,65 +375,6 @@ def time_stretch(x, factor):
     return resample_linear(x, int(round(sr * factor)), sr)
 
 
-def time_stretch_pitch(x, factor, sr=None, frame_ms=32.0, search_ms=12.0):
-    """保音高变速（WSOLA）：只拉长/压缩语速，音高与共振峰不动。
-
-    为什么必须和 ``time_stretch`` 分开：后者是重采样，加速时把基频和共振峰
-    一起抬高，等于换了个音色。真实「说得慢」是音高不变、音节被拉长；用重采样
-    去模拟慢速，模型学到的其实是「换音色」，所以 spd_slow 一直治不好
-    （实测 0.726，操作头只有 0.707）。
-
-    做法：合成帧 50% 重叠相加；每帧在名义分析位置 ±search_ms 内挑一段波形，
-    使它和上一帧的自然延续最相似，拼接处相位连续，既不变调也不出现 OLA 的
-    周期断裂。TTA 仍然用 ``time_stretch``，保持历史指标可比。
-
-    factor>1 变快、时长变短；输出长度为 ``len(x)/factor``。
-    """
-    x = np.asarray(x, dtype=np.float32).reshape(-1)
-    factor = float(factor)
-    if factor <= 0 or abs(factor - 1.0) < 1e-6 or x.size == 0:
-        return x.astype(np.float32, copy=True)
-    sr = int(sr or config.SAMPLE_RATE)
-    n = max(64, int(round(frame_ms * sr / 1000.0)))
-    n -= n % 2                          # 偶数帧长，50% 重叠的 Hann 窗和恒为 1
-    hs = n // 2                         # 合成帧移
-    ha = hs * factor                    # 分析帧移（可为小数）
-    if x.size < 2 * n:                  # 太短只剩一两帧，退回重采样
-        return resample_linear(x, int(round(sr * factor)), sr)
-
-    n_out = int(round(x.size / factor))
-    win = (0.5 - 0.5 * np.cos(2.0 * np.pi * np.arange(n) / n)).astype(np.float32)
-    y = np.zeros(n_out + n, dtype=np.float32)
-    wsum = np.zeros(n_out + n, dtype=np.float32)
-    search = max(1, int(round(search_ms * sr / 1000.0)))
-    last = x.size - n
-    heads = np.lib.stride_tricks.sliding_window_view(x, hs)
-
-    start = 0
-    m = 0
-    while m * hs < n_out:
-        if m > 0:
-            nominal = int(round(m * ha))
-            target = x[start + hs:start + 2 * hs]      # 上一帧之后的自然延续
-            lo = max(0, min(nominal - search, last))
-            hi = max(lo, min(nominal + search, last))
-            if target.size == hs and hi > lo:
-                cand = heads[lo:hi + 1]                # 每个候选位置的前半帧
-                num = cand @ target
-                den = np.sqrt(np.einsum("ij,ij->i", cand, cand)) + 1e-8
-                start = lo + int(np.argmax(num / den))
-            else:
-                start = min(max(nominal, 0), last)
-        pos = m * hs
-        chunk = x[start:start + n]
-        y[pos:pos + chunk.size] += chunk * win[:chunk.size]
-        wsum[pos:pos + chunk.size] += win[:chunk.size]
-        m += 1
-
-    y = y[:n_out]
-    return (y / np.maximum(wsum[:n_out], 1e-6)).astype(np.float32)
-
-
 def mix_at_snr(speech, noise, snr_db):
     """按指定 SNR 把噪声混进语音，返回等长信号。"""
     speech = np.asarray(speech, dtype=np.float32)
