@@ -667,6 +667,13 @@ def main(argv=None):
     args = build_parser().parse_args(argv)
     if getattr(args, "cmvn", ""):
         config.FEATURE["cmvn"] = args.cmvn
+    else:
+        # 未显式指定时继承建库时实际使用的 cmvn，避免把 config 默认值写进
+        # model_meta.json（否则推理/端侧会按错误的归一化方式取特征）。
+        ds_meta = common.read_json(os.path.join(args.data_dir, "meta.json"))
+        ds_cmvn = (ds_meta.get("feature") or {}).get("cmvn")
+        if ds_cmvn:
+            config.FEATURE["cmvn"] = ds_cmvn
     return check(args) if args.check else train(args)
 
 
