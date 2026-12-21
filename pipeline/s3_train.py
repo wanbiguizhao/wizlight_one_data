@@ -68,12 +68,17 @@ class NpyDataset:
     所以模型看到的是「真声音 + 静音」，而不是「真声音 + 均值能量帧」。
     """
 
-    def __init__(self, data_dir, split, variable=True, drop_truncated=False):
+    def __init__(self, data_dir, split, variable=True, drop_truncated=False,
+                 augment=False, delta_order=0, specaug_cfg=None, seed=42):
         import torch
 
         self.x = np.load(os.path.join(data_dir, f"{split}_x.npy"), mmap_mode="r")
         self.y = np.load(os.path.join(data_dir, f"{split}_y.npy"), mmap_mode="r")
         self.max_frames = int(self.x.shape[2])
+        self.augment = bool(augment)
+        self.delta_order = int(delta_order)
+        self.specaug_cfg = dict(specaug_cfg or {})
+        self._rng = np.random.default_rng(int(seed) + (0 if self.augment else 1))
         len_path = os.path.join(data_dir, f"{split}_len.npy")
         pad_path = os.path.join(data_dir, f"{split}_pad.npy")
         if os.path.exists(len_path):
@@ -111,8 +116,16 @@ class NpyDataset:
         j = int(self.indices[i])
         t = int(self.lengths[j])
         t = max(1, min(t, self.max_frames))
-        x = np.array(self.x[j, :, :t, :], dtype=np.float32)
+        x = np.array(self.x[j, :, :t, :], dtype=np.float32)  # [1,T,40]
         y = np.array(self.y[j], dtype=np.int64)
+
+        if self.augment and self.specaug_cfg:
+            x = features.specaugment_np(x, self.specaug_cfg, self._rng)
+
+        if self.delta_order > 0:
+            # [1,T,40] -> [T,40] -> 差分堆叠 [D,T,40]
+            x = features.stack_delta(x[0], order=self.delta_order)
+
         return (
             self._torch.from_numpy(x),
             np.asarray(self.pads[j], dtype=np.float32),
@@ -266,7 +279,8 @@ def check(args):
         import torch
 
         model = models.build_model().eval()
-        dummy = torch.zeros(1, *config.input_shape())
+        in_ch = models.model_in_channels()
+        dummy = torch.zeros(1, in_ch, *config.input_shape()[1:])
         with torch.no_grad():
             out = model(dummy)
         record("三头输出形状", [tuple(o.shape) for o in out] ==
@@ -399,12 +413,19 @@ def train(args):
     )
     print(f"[技能3] device={device}")
 
+    delta_order = int(config.TRAIN.get("delta_order", 0) or 0)
+    specaug_cfg = config.TRAIN.get("specaug", {})
     train_ds = NpyDataset(data_dir, "train", variable=not args.fixed_length,
-                          drop_truncated=args.drop_truncated)
+                          drop_truncated=args.drop_truncated,
+                          augment=True, delta_order=delta_order,
+                          specaug_cfg=specaug_cfg if specaug_cfg.get("enabled") else None,
+                          seed=args.seed)
     val_ds = NpyDataset(data_dir, "val", variable=not args.fixed_length,
-                        drop_truncated=args.eval_drop_truncated)
+                        drop_truncated=args.eval_drop_truncated,
+                        augment=False, delta_order=delta_order, seed=args.seed)
     test_ds = NpyDataset(data_dir, "test", variable=not args.fixed_length,
-                         drop_truncated=args.eval_drop_truncated)
+                         drop_truncated=args.eval_drop_truncated,
+                         augment=False, delta_order=delta_order, seed=args.seed)
     if args.drop_truncated:
         print(f"  剔除满窗样本：训练 {len(train_ds)} 条"
               f"（原 {len(np.load(os.path.join(data_dir, 'train_y.npy'), mmap_mode='r'))}）")
@@ -545,7 +566,8 @@ def train(args):
     # ncnn 运行时会按输入的 h 重新推导，所以 ESP32 侧可以喂任意帧数。
     # 这条假设由 s4 的「变长推理」对比验证（torch 与 ncnn 在同一条短句上概率应一致）。
     export_model = models.MultiCmdExport(model).to("cpu").eval()
-    dummy = torch.zeros(1, *config.input_shape())
+    in_ch = models.model_in_channels()
+    dummy = torch.zeros(1, in_ch, *config.input_shape()[1:])
     with torch.no_grad():
         traced = torch.jit.trace(export_model, dummy)
     traced.save(os.path.join(out_dir, "model.pt"))
@@ -562,6 +584,8 @@ def train(args):
         "model": {k: (list(v) if isinstance(v, tuple) else v) for k, v in config.MODEL.items()},
         "decode": dict(config.DECODE),
         "dynamic_frames": not args.fixed_length,
+        "delta_order": int(config.TRAIN.get("delta_order", 0) or 0),
+        "specaug": dict(config.TRAIN.get("specaug", {})),
         "length_mode": ("bucketed" if int(config.FEATURE.get("length_bucket", 1) or 1) > 1
                         else "variable") if not args.fixed_length else "fixed",
         "length_bucket": int(config.FEATURE.get("length_bucket", 1) or 1),
@@ -659,6 +683,10 @@ def build_parser():
                    help="每轮评估前用训练集重算 BN 统计（消掉 val 大幅震荡，让 best_model 选得准）")
     p.add_argument("--target-valid-acc", type=float, default=0.0,
                    help="验证集有效指令全对率低于该值时返回码 1")
+    p.add_argument("--delta-order", type=int, default=-1, choices=(0, 1, 2),
+                   help="差分阶数：0=静态；1=+Δ；2=+Δ+ΔΔ；-1 沿用 config.TRAIN")
+    p.add_argument("--specaug", action="store_true",
+                   help="开启训练期频谱/时间掩码（SpecAugment，推理零成本）")
     return p
 
 
@@ -674,6 +702,10 @@ def main(argv=None):
         ds_cmvn = (ds_meta.get("feature") or {}).get("cmvn")
         if ds_cmvn:
             config.FEATURE["cmvn"] = ds_cmvn
+    if getattr(args, "delta_order", -1) >= 0:
+        config.TRAIN["delta_order"] = int(args.delta_order)
+    if getattr(args, "specaug", False):
+        config.TRAIN["specaug"]["enabled"] = True
     return check(args) if args.check else train(args)
 
 

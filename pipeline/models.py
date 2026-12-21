@@ -43,12 +43,19 @@ def pool_dim(cfg=None):
     return c4 * 2
 
 
+def model_in_channels(cfg=None):
+    """模型首层输入通道：静态 1 + 差分阶数（0/1/2）。"""
+    delta_order = int(config.TRAIN.get("delta_order", 0) or 0)
+    return 1 + max(0, delta_order)
+
+
 def estimate_parameters(num_classes=None, cfg=None):
     cfg = cfg or config.MODEL
     num_classes = num_classes or slots.NUM_CLASSES
     c1, c2, c3, c4 = cfg["channels"]
+    in_ch = model_in_channels()
 
-    n = c1 * 1 * 3 * 3 + c1 * 2                     # stem conv + bn
+    n = c1 * in_ch * 3 * 3 + c1 * 2                 # stem conv + bn
     for cin, cout in ((c1, c2), (c2, c3), (c3, c4)):
         n += cin * 3 * 3 + cin * 2                  # depthwise + bn
         n += cin * cout + cout * 2                  # pointwise + bn
@@ -105,8 +112,9 @@ if TORCH_AVAILABLE:
 
             # stem 直接 (2,2) 下采样：25 ms/帧 -> 等效 50 ms/帧，峰值激活降到 1/4
             stem_stride = _as_pair(cfg.get("stem_stride", (2, 2)))
+            in_ch = model_in_channels()
             self.stem = nn.Sequential(
-                nn.Conv2d(1, c1, kernel_size=3, stride=stem_stride, padding=1, bias=False),
+                nn.Conv2d(in_ch, c1, kernel_size=3, stride=stem_stride, padding=1, bias=False),
                 nn.BatchNorm2d(c1),
                 nn.ReLU(inplace=True),
             )

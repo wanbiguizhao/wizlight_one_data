@@ -1,0 +1,56 @@
+# 真人 pilot 录制脚本（UTF-8）
+# 格式：文本 <TAB> room <TAB> action <TAB> param
+#   room   : master_bed living dining corridor second_bed
+#   action : open close brighten set_mode
+#   param  : none brighter dimmer night day warm
+# 动作-参数绑定已由脚本校验，非法组合会在启动时直接报错。
+# 说明：本模板每类先给 1~2 条句式试水；跑通后可复制行扩量，注意各类别均衡。
+
+# ---------- 开灯 open / param none ----------
+打开主卧的灯	master_bed	open	none
+把客厅的灯打开	living	open	none
+餐厅灯打开	dining	open	none
+请打开走廊灯	corridor	open	none
+帮我打开次卧的灯	second_bed	open	none
+
+# ---------- 关灯 close / param none ----------
+关闭主卧的灯	master_bed	close	none
+把客厅的灯关掉	living	close	none
+餐厅的灯关掉	dining	close	none
+走廊灯关掉	corridor	close	none
+麻烦关一下次卧的灯	second_bed	close	none
+
+# ---------- 调亮 brighten / param brighter ----------
+把主卧的灯调亮	master_bed	brighten	brighter
+客厅的灯亮一点	living	brighten	brighter
+调亮餐厅的灯	dining	brighten	brighter
+走廊灯调亮一点	corridor	brighten	brighter
+帮我把次卧的灯调亮	second_bed	brighten	brighter
+
+# ---------- 调暗 brighten / param dimmer ----------
+把主卧的灯调暗	master_bed	brighten	dimmer
+客厅的灯暗一点	living	brighten	dimmer
+调暗餐厅的灯	dining	brighten	dimmer
+走廊灯调暗一点	corridor	brighten	dimmer
+麻烦把次卧的灯调暗	second_bed	brighten	dimmer
+
+# ---------- 切模式 set_mode / night 夜灯 ----------
+把主卧的灯调成夜灯模式	master_bed	set_mode	night
+客厅切换到夜灯模式	living	set_mode	night
+餐厅设置成夜灯模式	dining	set_mode	night
+走廊的灯调成夜灯	corridor	set_mode	night
+次卧切换为夜灯模式	second_bed	set_mode	night
+
+# ---------- 切模式 set_mode / day 日灯 ----------
+把主卧的灯调成日灯模式	master_bed	set_mode	day
+客厅变成日灯模式	living	set_mode	day
+餐厅设置成日灯模式	dining	set_mode	day
+走廊的灯调成日灯	corridor	set_mode	day
+次卧切换为日灯模式	second_bed	set_mode	day
+
+# ---------- 切模式 set_mode / warm 暖光 ----------
+把主卧的灯调成暖光模式	master_bed	set_mode	warm
+客厅切换到暖光模式	living	set_mode	warm
+餐厅设置成暖光模式	dining	set_mode	warm
+走廊的灯调成暖光	corridor	set_mode	warm
+次卧切换为暖光模式	second_bed	set_mode	warm

@@ -51,3 +51,5 @@ pip-install-*/
 # 这几条 wav 是几十 KB 级的一次性输入，重建不了，必须跟着仓库走。
 !tts_gen/refs/*.wav
 !tts_gen/refs/**/*.wav
+tts_1213.pem
+setup_ssh_key.ps1

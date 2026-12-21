@@ -293,6 +293,76 @@ def extract_file(path, cfg=None):
 
 
 # ==========================================================================
+# 差分（Δ / ΔΔ）与训练期掩码（SpecAugment）—— 前端实验开关
+# ==========================================================================
+def _delta(feat, K=2):
+    """一阶差分。feat: [T,F] -> [T,F]，边界按 replicate 补帧。
+
+    标准 Kaldi 式权重：d[t] = Σ_{k=1..K} k·(x[t+k]-x[t-k]) / (2·Σ k²)。
+    在已做整句/帧归一化的静态特征上现算，端侧若启用差分，只需相邻帧局部加减。
+    帧维整体向量化（只保留 K 步移位），避免逐帧 Python 循环拖慢训练。
+    """
+    feat = np.asarray(feat, dtype=np.float32)
+    T, F = feat.shape
+    den = 2.0 * float(sum(k * k for k in range(1, K + 1)))
+    padded = np.pad(feat, ((K, K), (0, 0)), mode="edge")
+    num = np.zeros_like(feat)
+    for k in range(1, K + 1):
+        hi = padded[K + k:T + K + k]
+        lo = padded[K - k:T + K - k]
+        num += k * (hi - lo)
+    return (num / den).astype(np.float32)
+
+
+def stack_delta(feat, order=0, K=2):
+    """静态 + 差分堆叠。feat: [T,F] -> [D,T,F]，D = 1 + order。
+
+    order=0 原样返回 [1,T,F]；order=1 拼一阶；order=2 再拼二阶差分。
+    """
+    feat = np.asarray(feat, dtype=np.float32)
+    layers = [feat]
+    if order >= 1:
+        d1 = _delta(feat, K)
+        layers.append(d1)
+    if order >= 2:
+        d2 = _delta(d1, K)
+        layers.append(d2)
+    return np.stack(layers, axis=0)
+
+
+def specaugment_np(x, cfg, rng):
+    """训练期掩码。x: [1,T,F] float32，就地返回掩码后的副本。
+
+    频率掩码：随机挑若干连续 Mel 带置 0；时间掩码：随机挑若干连续帧置 0。
+    0 在 frame-CMVN 域等于“本句平均能量帧”，作为掩码目标值可接受。
+    """
+    x = np.array(x, dtype=np.float32, copy=True)
+    _, T, F = x.shape
+    fm = int(cfg.get("freq_mask_num", 1))
+    fmax = int(cfg.get("freq_max_bands", 6))
+    tm = int(cfg.get("time_mask_num", 1))
+    tmax = int(cfg.get("time_max_frames", 16))
+
+    for _ in range(fm):
+        if fmax <= 0:
+            break
+        w = int(rng.integers(1, min(fmax, F) + 1))
+        if F - w <= 0:
+            continue
+        f0 = int(rng.integers(0, F - w))
+        x[:, :, f0:f0 + w] = 0.0
+    for _ in range(tm):
+        if tmax <= 0:
+            break
+        w = int(rng.integers(1, min(tmax, T) + 1))
+        if T - w <= 0:
+            continue
+        t0 = int(rng.integers(0, T - w))
+        x[:, t0:t0 + w, :] = 0.0
+    return x
+
+
+# ==========================================================================
 # 导出 C 侧查找表
 # ==========================================================================
 def export_c_tables(path, cfg=None):
