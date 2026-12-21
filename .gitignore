@@ -10,6 +10,7 @@ __pycache__/
 # 训练数据 npy、TTS wav、权重、量化 bin、ncnn/pnnx 导出物
 pipeline/build/
 tts_gen/wav_cosyvoice3/
+tts_gen/wav_cosyvoice3_fast/
 *.npy
 *.wav
 *.pt
