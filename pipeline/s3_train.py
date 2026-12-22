@@ -482,6 +482,15 @@ def train(args):
     )
 
     model = models.build_model().to(device)
+    if args.init_from:
+        ckpt = torch.load(args.init_from, map_location=device)
+        init_sd = ckpt.get("state_dict", ckpt) if isinstance(ckpt, dict) else ckpt
+        missing, unexpected = model.load_state_dict(init_sd, strict=False)
+        print(f"  继承初始化：{args.init_from}")
+        if missing:
+            print(f"    未匹配键（{len(missing)}）：{', '.join(missing)}")
+        if unexpected:
+            print(f"    多余键（{len(unexpected)}）：{', '.join(unexpected)}")
     n_params = models.count_parameters(model)
     print(f"[技能3] 参数量 {n_params}（int8 约 {n_params / 1024:.1f} KB）")
 
@@ -722,6 +731,8 @@ def build_parser():
                    help="真实后端样本的逐样本损失权重（1.0=不加权；10=提权 10 倍）")
     p.add_argument("--real-backend", default="esp32_human",
                    help="参与加权的样本 backend 标记（对齐 labels.csv 的 backend 列）")
+    p.add_argument("--init-from", default="",
+                   help="继承微调：从已有 best_model.pth / state_dict 加载权重后再训练")
     return p
 
 

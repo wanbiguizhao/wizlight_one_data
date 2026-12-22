@@ -186,7 +186,26 @@ TTA3 joint 0.400→0.800（+40pt），e2e 0.200→0.650（+45pt）。方向与�
 ### 8.5 遗留与下一步
 
 1. 扩录：多说话人 + brighten/darken/set_mode 三类真实语音，复核 R2 真实域增益与 set_mode 退化。
-2. 补第三跑（可选）：合成+真实 1:1 不加权对照，分离"混入真实"与"加权提权"各自贡献。
-3. 调权重：当前 ×10 对 set_mode 退化偏大，可试 ×5 或按类别均衡。
+2. ~~补第三跑（可选）：合成+真实 1:1 不加权对照~~ **已取消**：委托人明确不再跑 ×5 权重或 1:1 不加权对照。
+3. ~~调权重：当前 ×10 对 set_mode 退化偏大，可试 ×5 或按类别均衡~~ **已取消**（同上）。
 4. R3 专用模型暂挂起，待动作头训练侧问题定位后再评估。
+
+### 8.6 服务器清理与最新 fp32 继承包（2026-12-22）
+
+**清理（旧消融产物，删除前均已备份本地 `pipeline/build/`）**：
+- 旧消融 s3 检查点：`s3_baseline_ctrl / s3_d1 / s3_d2 / s3_sa / s3_train / s3_train_mixed /
+  s3_train_v576 / s3_train_v576_cap / s3_train_v576_global / s3_train_v576_s43 / s3_train_v576_s7`；
+- 旧量化/部署包：`s4_ctrl_int8 / s4_ctrl_int8_sweep / s5_ctrl / s5_deploy`；
+- 陈旧标签目录 `mixed/`（现行 `mixed_quota/`）及配套旧日志。
+
+**服务器保留**：合成源 `s1_tts`；当前 pilot 数据集 `s2_base / s2_mixed_real / s2_oc`；
+模型 `s3_base / s3_mixed / s3_oc`；`mixed_quota / oc_only / real_quota / real_pilot / mic_dump*`。
+
+**最新 fp32 继承包**：`pipeline/build/s3_mixed/`（真实域最优，继承微调起点）
+- `best_model.pth`：state_dict，50 键 / 40313 参数，可训练权重全 fp32
+  （int64 仅为 BN `num_batches_tracked` 计数器）；`model.pt`：CPU trace 的 TorchScript；
+  附 `model_meta.json / train_log.csv / report.md`。
+- 本地与服务器 MD5 一致；本地 CPU 可直接加载，键无缺失/多余。
+- 继承入口：`s3_train.py --init-from pipeline/build/s3_mixed/best_model.pth`
+  （同架构，严格匹配；缺/多键会在启动日志列出）。
 
