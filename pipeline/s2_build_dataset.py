@@ -407,6 +407,8 @@ def run(args):
             "split": split, "audio_path": common.relpath(wav_path, out_dir),
             "text": r["text"], "room_id": label[0], "action_id": label[1],
             "param_id": label[2], "is_negative": 0,
+            "backend": r.get("backend", ""), "voice": r.get("voice", ""),
+            "conditions": r.get("conditions", ""),
         }
         push_item(split, wav_path, label, dict(base_meta, aug_idx=0), 0, i)
         if split == "train" and args.aug > 0:
@@ -461,6 +463,7 @@ def run(args):
             "split": split, "audio_path": common.relpath(path, out_dir),
             "text": "", "room_id": label[0], "action_id": label[1],
             "param_id": label[2], "is_negative": 1,
+            "backend": "negative", "voice": "", "conditions": "",
         }
         push_item(split, path, label, dict(base_meta, aug_idx=0), 0, 1000000 + j)
         if split == "train" and args.aug > 0:

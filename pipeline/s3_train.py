@@ -69,7 +69,8 @@ class NpyDataset:
     """
 
     def __init__(self, data_dir, split, variable=True, drop_truncated=False,
-                 augment=False, delta_order=0, specaug_cfg=None, seed=42):
+                 augment=False, delta_order=0, specaug_cfg=None, seed=42,
+                 sample_weights=None):
         import torch
 
         self.x = np.load(os.path.join(data_dir, f"{split}_x.npy"), mmap_mode="r")
@@ -91,6 +92,13 @@ class NpyDataset:
             self.pads = np.zeros(len(self.x), dtype=np.float32)
         self.variable = bool(variable)
         self._torch = torch
+        if sample_weights is None:
+            self.weights = np.ones(len(self.x), dtype=np.float32)
+        else:
+            self.weights = np.asarray(sample_weights, dtype=np.float32)
+            if len(self.weights) != len(self.x):
+                raise SystemExit(
+                    f"样本权重长度 {len(self.weights)} 与数据集 {len(self.x)} 不一致")
         if self.variable:
             # T = bucket(有效帧数)：训练/验证/端侧共用同一套长度，避免池化特征漂移
             self.lengths = np.array([features.bucket_frames(int(v), config.FEATURE)
@@ -130,6 +138,7 @@ class NpyDataset:
             self._torch.from_numpy(x),
             np.asarray(self.pads[j], dtype=np.float32),
             self._torch.from_numpy(y),
+            float(self.weights[j]),
         )
 
 
@@ -145,6 +154,7 @@ def pad_collate(batch, jitter=False, max_frames=None, bucket=None):
 
     xs = [b[0] for b in batch]
     ys = [b[2] for b in batch]
+    ws = [float(b[3]) if len(b) > 3 else 1.0 for b in batch]
     max_t = max(x.shape[1] for x in xs)
     target = max_t
     if jitter and bucket and max_frames:
@@ -152,13 +162,13 @@ def pad_collate(batch, jitter=False, max_frames=None, bucket=None):
         if steps > 0:
             target = int(max_t) + int(bucket) * int(np.random.randint(0, steps + 1))
     out = torch.empty(len(xs), xs[0].shape[0], target, xs[0].shape[-1], dtype=torch.float32)
-    for i, (x, pad_value, _) in enumerate(batch):
+    for i, (x, pad_value, _, _w) in enumerate(batch):
         # pad_value 是标量（global CMVN）或 [F] 向量（band CMVN），
         # 统一摊成 (1,1,F) 后广播，句尾每个 Mel 维填自己的静音值。
         pad = np.asarray(pad_value, dtype=np.float32).reshape(1, 1, -1)
         out[i].copy_(torch.from_numpy(np.ascontiguousarray(pad)).expand_as(out[i]))
         out[i, :, :x.shape[1], :] = x
-    return out, torch.stack(ys)
+    return out, torch.stack(ys), torch.tensor(ws, dtype=torch.float32)
 
 
 def make_collate(jitter=False):
@@ -328,7 +338,7 @@ def precise_bn(model, loader, device):
         m.momentum = None      # 累积平均：等于对全训练集算真实均值/方差
         m.train()
     with torch.no_grad():
-        for x, _ in loader:
+        for x, _y, _w in loader:
             model(x.to(device))
     for m in bns:
         m.momentum = 0.1       # 恢复默认，后续训练继续滑动更新
@@ -346,12 +356,13 @@ def evaluate(model, loader, device, criterions=None):
     loss_sum = 0.0
 
     with torch.no_grad():
-        for x, y in loader:
+        for x, y, _w in loader:
             x, y = x.to(device), y.to(device)
             outputs = model(x)
             if criterions is not None:
                 loss = sum(
-                    config.MODEL["loss_weights"][i] * criterions[i](outputs[i], y[:, i])
+                    config.MODEL["loss_weights"][i]
+                    * criterions[i](outputs[i], y[:, i]).mean()
                     for i in range(3)
                 )
                 loss_sum += float(loss.item()) * x.size(0)
@@ -415,11 +426,26 @@ def train(args):
 
     delta_order = int(config.TRAIN.get("delta_order", 0) or 0)
     specaug_cfg = config.TRAIN.get("specaug", {})
+    # 真实行采样加权：按 train_samples.csv 的 backend 标记给指定后端样本提权重
+    sample_weights = None
+    if args.real_weight != 1.0:
+        samples_csv = os.path.join(data_dir, "train_samples.csv")
+        if os.path.exists(samples_csv):
+            samp = common.read_csv(samples_csv)
+            sample_weights = np.array([
+                args.real_weight if (s.get("backend") or "") == args.real_backend else 1.0
+                for s in samp], dtype=np.float32)
+            n_real = int((sample_weights > 1.0).sum())
+            print(f"  真实行加权: {n_real} 条 ×{args.real_weight} "
+                  f"（后端 {args.real_backend}）")
+        else:
+            print("  [警告] 未找到 train_samples.csv，采样加权未生效")
+
     train_ds = NpyDataset(data_dir, "train", variable=not args.fixed_length,
                           drop_truncated=args.drop_truncated,
                           augment=True, delta_order=delta_order,
                           specaug_cfg=specaug_cfg if specaug_cfg.get("enabled") else None,
-                          seed=args.seed)
+                          seed=args.seed, sample_weights=sample_weights)
     val_ds = NpyDataset(data_dir, "val", variable=not args.fixed_length,
                         drop_truncated=args.eval_drop_truncated,
                         augment=False, delta_order=delta_order, seed=args.seed)
@@ -464,6 +490,7 @@ def train(args):
         nn.CrossEntropyLoss(
             weight=torch.tensor(losses[i], dtype=torch.float32, device=device),
             label_smoothing=config.MODEL["label_smoothing"],
+            reduction="none",
         )
         for i in range(3)
     ]
@@ -493,12 +520,16 @@ def train(args):
         model.train()
         loss_sum = 0.0
         seen = 0
-        for x, y in train_loader:
-            x, y = x.to(device), y.to(device)
+        for x, y, w in train_loader:
+            x, y, w = x.to(device), y.to(device), w.to(device)
             optimizer.zero_grad(set_to_none=True)
             outputs = model(x)
+            head_losses = []
+            for i in range(3):
+                ce = criterions[i](outputs[i], y[:, i])      # [B] 逐样本
+                head_losses.append((w * ce).sum() / w.sum())
             loss = sum(
-                config.MODEL["loss_weights"][i] * criterions[i](outputs[i], y[:, i])
+                config.MODEL["loss_weights"][i] * head_losses[i]
                 for i in range(3)
             )
             loss.backward()
@@ -687,6 +718,10 @@ def build_parser():
                    help="差分阶数：0=静态；1=+Δ；2=+Δ+ΔΔ；-1 沿用 config.TRAIN")
     p.add_argument("--specaug", action="store_true",
                    help="开启训练期频谱/时间掩码（SpecAugment，推理零成本）")
+    p.add_argument("--real-weight", type=float, default=1.0,
+                   help="真实后端样本的逐样本损失权重（1.0=不加权；10=提权 10 倍）")
+    p.add_argument("--real-backend", default="esp32_human",
+                   help="参与加权的样本 backend 标记（对齐 labels.csv 的 backend 列）")
     return p
 
 
