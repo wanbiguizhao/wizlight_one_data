@@ -209,3 +209,31 @@ TTA3 joint 0.400→0.800（+40pt），e2e 0.200→0.650（+45pt）。方向与�
 - 继承入口：`s3_train.py --init-from pipeline/build/s3_mixed/best_model.pth`
   （同架构，严格匹配；缺/多键会在启动日志列出）。
 
+### 8.7 ncnn / int8 部署包（2026-12-22，真机测试用）
+
+产物目录：`pipeline/build/s5_mixed/`（本地与服务器 MD5 一致）。
+工具链：pnnx `/workspace/tool/pnnx/...`、ncnn2int8 `/workspace/tool/ncnn/build-linux/...`。
+
+**部署文件**：
+- `model_int8.param / model_int8.bin`：端侧 int8 部署包（ESP32 烧录用，42.9 KB）；
+- `model.ncnn.param / model.ncnn.bin`：pnnx 转出的 fp32 ncnn 图（156.9 KB）；
+- `model.pt / best_model.pth / model_meta.json`：fp32 TorchScript 与 state_dict；
+- `model.table / table_report.json`：int8 量化表（11 个权重层全部入表）；
+- `esp32/`：IDF 组件（`cmd_model.cpp/.h`、`cmd_labels.h`、`model_info.h`、`CMakeLists.txt`），
+  blob 名 `in0 → out0/out1/out2`，类别 6/5/7，阈值 0.55。
+
+**s4 对齐校验（合成 test，n=1832，剔满窗，可部署口径）**：
+
+| 后端 | room | action | param | joint_valid | e2e_valid |
+| --- | --- | --- | --- | --- | --- |
+| torch fp32 | 0.970 | 0.938 | 0.939 | 0.879 | 0.816 |
+| ncnn fp32 图 | 0.970 | 0.938 | 0.939 | 0.879 | 0.816 |
+| ncnn int8 | 0.940 | 0.899 | 0.895 | 0.797 | 0.706 |
+
+- **pnnx 转换正确**：ncnn fp32 与 torch 指标完全一致，最大概率差 0.00035（口径应 <0.02）。
+- **掉点来自 int8 量化**：joint_valid −8.2pt、e2e −11.0pt；旧基线 int8 当年同为
+  joint_valid −16.9pt 的量级，属本项目量化链路既有特性，非本次转换回归。
+- 对照指标留档：`build/s4_mixed_torch / s4_mixed_ncnn_fp32 / s4_mixed_int8/metrics.json`。
+- 待真机复核：int8 在真实 ESP32 上的延迟/误触发；若掉点不可接受，再回炉量化校准
+  （激活分位、权重逐通道/逐张量）或保留 fp32 ncnn 图上板。
+
