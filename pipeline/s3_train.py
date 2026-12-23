@@ -424,6 +424,13 @@ def train(args):
     )
     print(f"[技能3] device={device}")
 
+    if args.room_weight != 1.0:
+        lw = list(config.MODEL["loss_weights"])
+        lw[0] = float(args.room_weight)
+        config.MODEL["loss_weights"] = tuple(lw)
+        print(f"  房间头损失加权: room x{args.room_weight} -> "
+              f"{config.MODEL['loss_weights']}")
+
     delta_order = int(config.TRAIN.get("delta_order", 0) or 0)
     specaug_cfg = config.TRAIN.get("specaug", {})
     # 真实行采样加权：按 train_samples.csv 的 backend 标记给指定后端样本提权重
@@ -733,6 +740,8 @@ def build_parser():
                    help="参与加权的样本 backend 标记（对齐 labels.csv 的 backend 列）")
     p.add_argument("--init-from", default="",
                    help="继承微调：从已有 best_model.pth / state_dict 加载权重后再训练")
+    p.add_argument("--room-weight", type=float, default=1.0,
+                   help="房间头损失权重倍率（1.0=均衡；>1 提高房间头在多任务损失中的占比）")
     return p
 
 
