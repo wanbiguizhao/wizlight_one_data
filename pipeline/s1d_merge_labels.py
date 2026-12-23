@@ -92,7 +92,12 @@ def run(args):
     base_dir = os.path.dirname(out_path)
     mode = "rel" if args.rel else "abs"
     synth_rows, synth_bad = load_and_check(os.path.abspath(args.synth), "合成", base_dir, mode)
-    real_rows, real_bad = load_and_check(os.path.abspath(args.real), "真人", base_dir, mode)
+    # 真人可传多路（旧批 esp32 配额 / mic_pc pilot / 新批板端），各路按自身目录解析
+    real_rows, real_bad = [], []
+    for rp in args.real:
+        part_rows, part_bad = load_and_check(os.path.abspath(rp), "真人", base_dir, mode)
+        real_rows.extend(part_rows)
+        real_bad.extend(part_bad)
 
     # 文本撞车统计（s2 按文本同组划分，列出便于核对）
     synth_texts = {r["text"] for r in synth_rows}
@@ -142,8 +147,9 @@ def run(args):
 def build_parser():
     p = argparse.ArgumentParser(description="合并合成 + 真人 labels 为混合训练表")
     p.add_argument("--synth", default=os.path.join(config.S1_OUT, "labels.csv"))
-    p.add_argument("--real", default=os.path.join(
-        config.BUILD_DIR, "real_pilot", "labels.csv"))
+    p.add_argument("--real", nargs="+", default=[os.path.join(
+        config.BUILD_DIR, "real_pilot", "labels.csv")],
+        help="真人 labels.csv 可传多路，按各自目录解析并去重")
     p.add_argument("--out", default=os.path.join(config.BUILD_DIR, "mixed", "labels.csv"))
     p.add_argument("--rel", action="store_true",
                    help="audio_path 写成相对合并 csv 目录的 POSIX 相对路径（上传 Linux 服务器用）")

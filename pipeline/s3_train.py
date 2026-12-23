@@ -510,14 +510,41 @@ def train(args):
         )
         for i in range(3)
     ]
-    optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
+    # 分层参数组：骨干 = stem/blocks/embed；三头 = head_room/head_action/head_param。
+    # 继承微调时可冻结骨干只训头，或给骨干更低 lr（分层微调），避免小批真人数据
+    # 把合成底座的声学先验冲掉、或在稀疏类别上过拟合。
+    head_params, backbone_params = [], []
+    for name, p in model.named_parameters():
+        (head_params if name.startswith("head_") else backbone_params).append(p)
+
+    head_lr = args.head_lr if args.head_lr > 0 else args.lr
+    backbone_lr = args.backbone_lr if args.backbone_lr > 0 else args.lr
+
+    if args.freeze_backbone:
+        for p in backbone_params:
+            p.requires_grad = False
+        param_groups = [{"params": head_params, "lr": head_lr}]
+        trainable = sum(p.numel() for p in head_params)
+        print(f"  冻结骨干：仅训三头，可训练参数 {trainable}（骨干 {len(backbone_params)} 组冻结）")
+    else:
+        param_groups = [
+            {"params": backbone_params, "lr": backbone_lr},
+            {"params": head_params, "lr": head_lr},
+        ]
+        trainable = sum(p.numel() for p in head_params + backbone_params)
+        if backbone_lr != head_lr:
+            print(f"  分层微调：骨干 lr={backbone_lr:.2e}，三头 lr={head_lr:.2e}")
+
+    optimizer = torch.optim.AdamW(param_groups, weight_decay=args.weight_decay)
     scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(
         optimizer, mode="max", factor=0.5, patience=max(0, int(args.sched_patience)),
         min_lr=1e-5,
     )
     warmup_epochs = max(0, int(math.ceil(float(args.lr_warmup))))
+    # 记录各组基础 lr，warmup 按组各自线性升到目标（分层 lr 下两组基线不同）
+    group_base_lr = [g["lr"] for g in optimizer.param_groups]
     if warmup_epochs:
-        print(f"  线性 warmup：前 {warmup_epochs} 轮升到 {args.lr:.2e}，期间不降 lr、不判早停")
+        print(f"  线性 warmup：前 {warmup_epochs} 轮升到各组目标 lr，期间不降 lr、不判早停")
 
     best_acc = -1.0
     best_epoch = -1
@@ -530,8 +557,8 @@ def train(args):
         # 否则前几轮低 lr 的低分会被当成「不提升」，把降 lr 和早停都触发掉。
         in_warmup = warmup_epochs > 0 and epoch <= warmup_epochs
         if in_warmup:
-            for group in optimizer.param_groups:
-                group["lr"] = args.lr * (epoch / float(warmup_epochs))
+            for gi, group in enumerate(optimizer.param_groups):
+                group["lr"] = group_base_lr[gi] * (epoch / float(warmup_epochs))
 
         model.train()
         loss_sum = 0.0
@@ -549,7 +576,8 @@ def train(args):
                 for i in range(3)
             )
             loss.backward()
-            nn.utils.clip_grad_norm_(model.parameters(), 5.0)
+            trainable_params = [p for g in optimizer.param_groups for p in g["params"]]
+            nn.utils.clip_grad_norm_(trainable_params, 5.0)
             optimizer.step()
             loss_sum += float(loss.item()) * x.size(0)
             seen += x.size(0)
@@ -650,6 +678,11 @@ def train(args):
             "seed": args.seed,
             "device": str(device),
             "loss_weights": config.MODEL["loss_weights"],
+            "init_from": args.init_from,
+            "freeze_backbone": bool(args.freeze_backbone),
+            "head_lr": head_lr,
+            "backbone_lr": backbone_lr,
+            "trainable_parameters": trainable,
         },
         "elapsed_sec": round(time.time() - t0, 2),
     }
@@ -740,6 +773,13 @@ def build_parser():
                    help="参与加权的样本 backend 标记（对齐 labels.csv 的 backend 列）")
     p.add_argument("--init-from", default="",
                    help="继承微调：从已有 best_model.pth / state_dict 加载权重后再训练")
+    p.add_argument("--freeze-backbone", action="store_true",
+                   help="继承微调时冻结骨干(stem/blocks/embed)，只训练三个分类头；"
+                        "避免小批真人数据把合成先验冲掉/过拟合")
+    p.add_argument("--head-lr", type=float, default=0.0,
+                   help="分类头参数组学习率（0=沿用 --lr）")
+    p.add_argument("--backbone-lr", type=float, default=0.0,
+                   help="骨干参数组学习率（0=沿用 --lr；分层微调时给骨干更低 lr，如 1e-4）")
     p.add_argument("--room-weight", type=float, default=1.0,
                    help="房间头损失权重倍率（1.0=均衡；>1 提高房间头在多任务损失中的占比）")
     return p

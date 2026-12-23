@@ -376,8 +376,10 @@ def run(args):
 
     common.write_csv(os.path.join(out_dir, "labels.csv"),
                      imported["train"], LABEL_FIELDS)
-    common.write_csv(os.path.join(out_dir, "real_eval.csv"),
-                     imported["eval"], LABEL_FIELDS)
+    # 本批可能无评测(ABC)行：空表跳过写入，避免 write_csv 拒空报错
+    if imported["eval"]:
+        common.write_csv(os.path.join(out_dir, "real_eval.csv"),
+                         imported["eval"], LABEL_FIELDS)
     if imported["child"]:
         common.write_csv(os.path.join(out_dir, "child_obs.csv"),
                          imported["child"], LABEL_FIELDS)
