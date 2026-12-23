@@ -1,0 +1,182 @@
+# 操作日志（operations_log.md）
+
+> 目的：记录本项目每次由助手执行的操作与产生的变化，便于回溯与回滚。
+> 约定：每次操作追加一条记录，包含【时间 / 类型 / 执行内容 / 变化 / 回滚方式】。
+> 类型分三级：`只读`（盘点、检查，不改任何文件）、`写入`（新建/修改文件）、`删除`（清理数据，须先经确认）。
+> 红线（沿用项目约定）：真实录音 mic_dump* / real_pilot / real_quota 只删冒烟批，评测集永不删；
+> `s3_mixed` 为 fp32 继承起点、`s5_mixed` 为现行部署包，均不动。
+
+---
+
+## 2026-12-22 19:48 · 两侧数据盘点（只读，未删除任何数据）
+
+**执行内容**（全部为只读命令）：
+
+1. 本地 PowerShell：逐目录统计 `wizlight_one_data` 顶层、`pipeline/build` 全部子目录、
+   `pipeline/9jmf7ln0`、`torchinductor_dream`、`.screenshots` 及 `CosyVoice` 顶层的磁盘占用；
+   核对 `data/template*.csv`、`s1_tts` 构成与 wav 数量、冒烟目录内容；`git status / log`。
+2. SSH 服务器（root@117.50.217.227:23）：`df -h`、`du` 盘点 `/workspace/*`、
+   仓库顶层、`pipeline/build/*`、`tts_gen/*`、`/tmp/*`、`/root/.cache/*`；
+   核对 `s1_tts/labels.csv` 指向、fast 目录与 s1_tts 的 wav 数量对应、
+   modelscope/whisper 缓存内容、`/tmp/wiz_backup_*` 内容、`git status / log`。
+
+**关键核实结论**：
+
+- 服务器磁盘 48G/79G（余 28G），12-22 早些时候的清理（见 `pilot_real_fusion.md` §8.6）已生效。
+- 本地与服务器 git HEAD 一致（`59fbead`）；服务器未跟踪：`build/`、`pipeline/cosyvoice_texts.csv`；
+  本地未跟踪：`docs/remote_server_context.md`。
+- `s1_tts`（服务器 1.4G，16306 条 16k wav）自包含，标签 `audio_path` 全部指向自身 `wav/`；
+  `tts_gen/wav_cosyvoice3_fast`（2.8G，16306 条 24k 原始）与其一一对应，属已被导入的上游中间产物。
+- **本地 `s1_tts/wav` 仅 8930/16306 条，不是完整备份**，不能当作服务器合成源的镜像，保留勿删。
+- `data/template.csv`（235KB）/ `template_v2.csv`（1.19MB）完好，此前列表显示"1 字节"为表格列宽截断，非异常。
+- `/root/.cache/modelscope`（1.1G）是 VAD/Paraformer/wetext 运行时模型，与 `pretrained_models` 不重复，删后下次 TTS/ASR 需重新下载。
+- `/root/.cache/whisper`：tiny 75M / base 145M / small 484M，12-21 ASR 审计刚用过。
+
+**清理候选清单（均未执行删除，待确认）**：
+
+服务器（合计约 4.8G + 零碎 ~100M）：
+
+| 路径 | 大小 | 性质 | 建议 |
+| --- | --- | --- | --- |
+| `tts_gen/wav_cosyvoice3_fast/` | 2.8G | 24k 原始 TTS，已导入 s1_tts | 可删；代价：日后重导入/改采样率需重跑 TTS |
+| `pipeline/build/s2_oc/` | 1.9G | R3 失败跑数据集 | 可删（oc_only 标签一条命令重建）；若近期做 R3 诊断则先留 |
+| `/root/.cache/pip` | 90M | pip 下载缓存 | 可删，无风险 |
+| `/tmp` 12-16 调试脚本约 20 个 + `handoff.tar.gz`(6.1M) + `wiz_backup_1797932817/` + `t.bin`/`576.patch`/`s6_40.csv`/chk 日志 | ~6.5M | 消融期临时脚本/已消费交接包/文档备份（原件在仓库） | 可删 |
+| `pipeline/build/` 旧消融预测：`synth_test_pred_{v576,v576_s43,global,cap}.csv`、`mic_dump3_pred_*` 各变体（保留现行 `pilot_eval.json`）、`mic_dump2_new_pred_*`、`d2_*_t3.json`、`mic_dump3_tta3.json` | ~5M | 12-16 测试对比数据 | 可删（本地 build 有部分同名副本） |
+| `pipeline/build/` 旧日志：`build_global.log`、`train_global.log`、`train_cap.log`、`train_s7.log`、`global_pipeline.log` | ~40K | 已删消融跑的日志 | 可删 |
+| 仓库根 `build/s4_bucket/` | 268K | 早期 s4 误落根目录的产物 | 可删 |
+| `pipeline/cosyvoice_texts.csv`、`/workspace/dm.py` | 36K | 历史文本导出/散落脚本 | 可删 |
+| `/root/.cache/whisper/{tiny,base}.pt` | 211M | ASR 审计若定用 small 则冗余 | 可选 |
+
+服务器保留：`s1_tts`、`s2_base`、`s2_mixed_real`（set_mode 回归复核要用）、
+`s3_base/s3_mixed/s3_oc`（oc 留作失败诊断）、`s5_mixed`、`s4_mixed_*` 对照指标、
+`real_quota/mixed_quota/oc_only/real_pilot/mic_dump*`、本轮 pilot 日志、
+`pretrained_models/py310/tool`、modelscope 缓存。
+
+本地（合计约 600M）：
+
+| 路径（相对仓库根） | 大小 | 性质 | 建议 |
+| --- | --- | --- | --- |
+| `pipeline/build/s2_dataset/` | 335M | 旧 390 帧数据集，已被 576 帧 pilot 取代 | 可删 |
+| `pipeline/build/_verify/` | 83M | 11-12 冒烟验证 | 可删 |
+| `pipeline/build/_s2_smoke_ch/` | 77M | 12-11 冒烟数据集 | 可删 |
+| `pipeline/build/s5_deploy/` | 37M | 12-3 旧部署包，被 s5_mixed 取代 | 可删 |
+| `pipeline/build/_v2_smoke/` | 27M | 11-28 冒烟 | 可删 |
+| `pipeline/build/_tta/`、`_quant_trim/`、`_quant_ablate/` | 28M | TTA/量化消融中间件 | 可删 |
+| `pipeline/build/_unit_tmp/`、`dump_test/`、`mic_dump_smoke/`、`_s3_check/`、`_s4_*_check/`、`_s4_int8_sweep/` | ~7M | 单测/冒烟临时件（mic_dump_smoke 为冒烟录音，非评测批） | 可删 |
+| `pipeline/build/s4_pc*/`、`s4_fp32_1677/`、`s4_ctrl_int8*/`、`s5_ctrl/` | ~2.5M | 旧量化对比 | 可删 |
+| `pipeline/build/` 散落 `_*.json/_*.sh/_diag.py` 及 check_/probe_/test_/smoke_/ab_/ensemble 一次性脚本 | ~1.5M | 调试残留 | 可删（脚本如需留档可先归档） |
+| `pipeline/9jmf7ln0/`、`torchinductor_dream/`（根+pipeline）、`s1_tts/.ipynb_checkpoints/` | ~1.3M | 空目录/编译缓存/notebook 缓存 | 可删 |
+
+本地保留：`s1_tts`（**不完整副本，勿删**）、`s3_mixed/s5_mixed/s4_mixed_*`（现行）、
+`real_quota/real_pilot/mic_dump2/mic_dump2_new/mic_dump3`（真实录音红线）、
+旧消融检查点 `s3_baseline_ctrl/s3_d1/s3_d2/s3_sa/s3_train*/` 与 `mixed/`、`s2_baseline_ctrl/`
+（服务器已删后的**唯一存档**，合计 <15M，建议留档或压缩归档）、
+`.venv/tool/data/docs/text_gen/tts_gen`。CosyVoice 本地仓库无中间数据，无需清理。
+
+**产生的变化**：仅新建本文件 `docs/operations_log.md`；两侧数据零改动。
+
+**回滚方式**：删除本文件即可（无其他变化）。
+
+---
+
+## 2026-12-22 19:53 · 本地清理（删除，用户已确认"本地候选全部删除"）
+
+**执行内容**：PowerShell `Remove-Item -Recurse -Force`，按上一条盘点确认的本地候选清单逐项删除，
+每项删除前记录实际大小、删除后 `Test-Path` 复核；共 25 个目录 + 22 个散落调试文件，47/47 成功。
+**服务器侧本次未做任何改动。**
+
+**删除明细**（相对仓库根，大小为删除前实测）：
+
+| 路径 | 大小 |
+| --- | --- |
+| `pipeline/build/s2_dataset/` | 335.15 MB |
+| `pipeline/build/_verify/` | 83.05 MB |
+| `pipeline/build/_s2_smoke_ch/` | 76.73 MB |
+| `pipeline/build/s5_deploy/` | 36.61 MB |
+| `pipeline/build/_v2_smoke/` | 27.31 MB |
+| `pipeline/build/_tta/` | 14.34 MB |
+| `pipeline/build/_quant_trim/` | 12.63 MB |
+| `pipeline/build/_unit_tmp/` | 5.69 MB |
+| `pipeline/build/mic_dump_smoke/` | 1.48 MB |
+| `pipeline/build/s1_tts/.ipynb_checkpoints/` | 1.33 MB |
+| `pipeline/build/s5_ctrl/` | 0.94 MB |
+| `pipeline/build/_quant_ablate/` | 0.92 MB |
+| `pipeline/build/s4_pc/` | 0.62 MB |
+| `pipeline/build/s4_ctrl_int8/`、`s4_ctrl_int8_sweep/` | 各 0.28 MB |
+| `pipeline/build/s4_pc_fp32/` | 0.24 MB |
+| `pipeline/build/s4_fp32_1677/` | 0.21 MB |
+| `pipeline/build/dump_test/` | 0.06 MB |
+| `pipeline/build/_s4_fp32_check/`、`_s4_int8_check/`、`_s4_int8_sweep/` | 各 0.04 MB |
+| `pipeline/build/_s3_check/`、`pipeline/9jmf7ln0/`、`torchinductor_dream/`（根）、`pipeline/torchinductor_dream/` | 空目录 |
+| `pipeline/build/` 散落文件 22 个：`_diag.py`、`_meta.sh`、`_meta2.sh`、`_npy.sh`、`_survey.sh`、`_s6_check.json`、`_mic_dump3_pred_oldmodel.json`、`_mic_fp32.json`、`_mic_int8.json`、`_mic_torch_tta3.json`、`_tta3_check.json`（各 ~0.15 MB）、`ab_domain.py`、`check_align.py`、`check_audio.py`、`check_resample.py`、`check_seg.py`、`ensemble3.py`、`probe_channels.py`、`probe_format.py`、`smoke_dump.py`、`test_capture_once.py`、`test_raw_level.py` | 合计 ~0.8 MB |
+
+**合计释放：598.7 MB**；`pipeline/` 占用 901.2 MB → **302.5 MB**。
+
+**删除后核验（全部通过）**：
+
+- 保护项存在性 17/17 True：`s1_tts`、`real_quota`、`real_pilot`、`mic_dump2/2_new/3`、
+  `s3_base/s3_mixed/s5_mixed/s4_mixed_int8`、旧消融唯一存档 `mixed/`、`s2_baseline_ctrl/`、
+  `s3_train/`、`s3_train_mixed/`、`s3_train_v576/`、`data/template.csv`、`template_v2.csv`；
+- 本地 `s1_tts/wav` 数量删除前后一致：**8930 条**，未受影响。
+
+**产生的变化**：仅上述 47 项被删除；本日志追加本条记录。其余文件零改动。
+
+**回滚方式**：未做备份（均为可再生的冒烟/旧版中间产物，git 不跟踪 build/）。
+如需重建：`s2_dataset` 需检出旧 390 帧配置后跑 `s2_build_dataset.py`；
+`s5_deploy` 可由保留的旧检查点（`s3_train/` 等）经 s5 重新导出；
+冒烟目录可由对应脚本重跑生成。旧消融检查点唯一存档已保留，不受影响。
+
+**遗留**：本地 `pipeline/build/` 下 `d2_*_t3.json`、`mic_dump3_pred_*` 变体等消融预测副本
+不在本次确认清单内，已保留；服务器候选清单（~4.8G）仍待确认。
+
+---
+
+## 2026-12-23 · 融合训练阶段结果归档（写入，仅日志/文档留档，未改模型与数据）
+
+**执行内容**：把本地 CPU 在固定 20 段真实评测（`real_eval.csv`，conditions=ABC，永不进训练/校准）
+上的 4 组后端 × TTA1/3 复测结果归档；逐条明细与归因见 `docs/pilot_real_fusion.md` §8.8，本条为阶段索引。
+
+**阶段结果**（阈值 0.55，n=20，开灯 10 / 关灯 10）：
+
+| 模型（后端） | TTA | joint | room | action | param | 拒识率 | e2e |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| base（torch fp32） | 1 | 0.450 | 0.550 | 0.800 | 0.900 | 0.750 | 0.150 |
+| mixed（torch fp32） | 1 | 0.700 | 0.750 | 0.950 | 1.000 | 0.300 | 0.550 |
+| mixed（torch fp32） | 3 | 0.800 | 0.850 | 0.950 | 1.000 | 0.300 | 0.650 |
+| mixed（ncnn fp32 图） | 1/3 | 与 torch 逐项一致 | — | — | — | — | — |
+| mixed（ncnn int8 部署包） | 1 | 0.500 | 0.550 | 0.900 | 1.000 | 0.450 | 0.400 |
+| mixed（ncnn int8 部署包） | 3 | 0.650 | 0.700 | 0.950 | 1.000 | 0.500 | 0.500 |
+
+**关键判断**：
+
+- 融合训练真实域增益在本地完整复现（e2e 15% → 55%，TTA1）；fp32 同步无损，pnnx 转换在真实音频上再次确认无损。
+- int8 量化真实域掉点放大：TTA1 joint −20pt / e2e −15pt / room −20pt（合成 test 仅 −8.2 / −11.0pt），掉点几乎全部来自 room 头；param 全对、action 仅错 1 条。
+- 房间混淆模式（按混淆矩阵复核）：**次卧是强吸引类**，自身 4/4 全对，错误多流入次卧（主卧/餐厅/走廊 → 次卧）；主卧/次卧仅首音节 zhǔ/cì 不同、共享尾字 wò；客厅/餐厅共享尾字 tīng。
+- 误执行风险（三头 argmax 错但过阈值会真开错灯）：fp32 TTA1 3/20（Q001/Q007/Q049，全错房间），int8 TTA1 3/20（Q001/Q019/Q046），int8 TTA3 0/20（代价是拒识率升到 50%）。
+- 稳定硬样本：Q007（客厅→走廊/次卧/餐厅）、Q058（"把次卧的灯关闭"→开灯，各模型各档均错），待抽听核对发音/标签对齐。
+
+**产物留档**：
+
+- `pipeline/build/real_quota/pilot_eval_local_20261223.json`（fp32 对照）、
+  `pilot_eval_int8_20261223.json`（ncnn fp32/int8）；
+- 明细与归因：`docs/pilot_real_fusion.md` §8.8；int8 复跑目录 `pipeline/build/_eval_real_int8/`（可复跑）。
+
+**遗留 / 待决**：
+
+- 房间头改进方案（独立房间分类模型 / 纯房间语料 / 其他）评估见本轮对话结论；
+- 部署形态待确认：单板固定房间（房间头可写死/砍掉）还是少数板子控全屋（必须语音判房间）；
+- set_mode 合成域 −5.5pt 回归红线仍在；真实数据单说话人、8 段/房间，扩录多说话人 + 其余三类真实语音复核尚未执行；
+- 口径红线：n=20、单说话人，±15–20pt 噪声，几个点的差异不作数。
+
+**产生的变化**：仅追加本条日志记录；模型、标签、音频、产物零改动。
+
+**回滚方式**：删除本段日志即可；无其他可回滚项。
+
+---
+
+## 历史记录（回填索引，非本日志执行）
+
+- 2026-12-22 早些时候：服务器旧消融 s3/s4/s5 与陈旧标签目录清理、fp32 继承包与 int8 部署包落地产物，
+  见 `docs/pilot_real_fusion.md` §8.6–8.7（删除前均已备份本地 `pipeline/build/`）。
+- 2026-12-13：服务器 SSH 免密与环境核验，见 `docs/remote_server_context.md`。
