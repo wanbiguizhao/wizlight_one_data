@@ -542,6 +542,68 @@ mic_pc 留出 7 条（tta1，6 条调暗/切模式缺类）：base 3/7、误 1�
 
 ---
 
+## 2026-12-23 s5/s4：s3_ft_b 的 ncnn/int8 量化部署与对拍校验
+
+**原因**：ft_b fp32 在真人开关域最优（正确执行 90%、0 误执行），需走通与旧 mixed 相同的 s5 量化 + s4 对拍链路，确认其可在 ESP32-S3 上以 int8 部署，并量化 int8 掉点幅度。
+
+**方案**：
+
+1. s5：`s3_ft_b/model.pt` → pnnx 转 ncnn fp32（fp16=0，保 fp32 权重供 gen_table 读 scale）；`gen_table` 用 s2_ft 校准集 300 条实测激活范围（p99.99，权重 scale 从 .bin 重算 32bit）；`ncnn2int8` 出 int8 param/bin。
+2. s4 对拍（s2_ft test 182 条，剔除满窗，变长按桶）：torch 基准 / ncnn fp32 / ncnn int8 三头 Top-1、联合、端到端与负样本误触发。
+3. 真人留出集复跑：quota 20（tta3）、pilot 7（tta1），fp32 与 int8 对照。
+4. 通过后同步部署包回本地（build/ 已 gitignore，本地产物）。
+
+**s5 结果**：pnnx / gen_table / ncnn2int8 三步均 ok；int8 bin 缩到 fp32 的 **27%**（真实量化）。
+
+| 项 | 数值 | 预算 | 结论 |
+| --- | --- | --- | --- |
+| int8 权重 | 41.9 KB（42912 B） | Flash 8 MB | OK |
+| ncnn fp32 bin | 153.2 KB（156852 B） | — | — |
+| 峰值激活 | 540.0 KB（stem） | — | — |
+| PSRAM arena | 432.0 KB | 8 MB | OK |
+| MAC/满窗 | 5.71 M（典型 237 帧 2.33 M） | — | — |
+
+blob：in0 → out0(room)/out1(action)/out2(param)。
+
+**s4 test 对拍（182 条）**：
+
+| 版本 | room | action | param | joint | joint_valid | e2e_valid | 误触发 |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| torch 基准 | 98.35% | 95.60% | 96.15% | 93.96% | 93.12% | 89.38% | 0.00% |
+| ncnn fp32 | 98.35% | 95.60% | 96.15% | 93.96% | 93.12% | 89.38% | 0.00% |
+| ncnn int8 | 96.15% | 90.11% | 91.21% | 85.71% | 83.75% | 74.38% | 0.00% |
+
+- ncnn fp32 与 torch 逐位一致，端口转换忠实。
+- int8 相对 torch：room −2.20pp、action −5.49pp、param −4.94pp、joint −8.25pp、joint_valid −9.37pp、e2e_valid −15.0pp；负样本误触发仍为 0。
+- 对照旧 mixed（1832 条）：torch→int8 joint −7.2pp、e2e_valid −11.0pp、room −3.0pp。ft_b int8 掉点同量级（room 保持更好，action/param 略多掉）。
+
+**真人留出集 int8 对照**：
+
+| 集 | 版本 | 正确执行 | 误执行 | 拒识 |
+| --- | --- | --- | --- | --- |
+| quota 开关 20（tta3） | ft_b fp32 | 18（90.0%） | 0 | 2 |
+| quota 开关 20（tta3） | **ft_b int8** | 15（75.0%） | 1 | 4 |
+| quota 开关 20（tta3） | mixed_new | 15（75.0%） | 0 | 5 |
+| pilot 7（tta1） | ft_b fp32 | 3（42.9%） | 0 | 4 |
+| pilot 7（tta1） | **ft_b int8** | 3（42.9%） | 0 | 4 |
+
+- int8 开关掉点集中在**房间头置信裕度**：4 条动作/参数全对但房间置信 <0.55 被拒识（low_room_conf）；1 条「打开走廊灯」误判为餐厅/开灯（走廊→餐厅），conf 0.581。动作头在 int8 下保持完好。
+- pilot 缺类域 int8 与 fp32 一致，0 误触发。
+
+**产物落点**：
+
+- 服务器 `pipeline/build/`：`s3_ft_b`（训练产物）、`s5_ft_b`（部署包 + esp32 组件）、`s4_ft_b_torch / s4_ft_b_fp32 / s4_ft_b_int8`（对拍 metrics/errors/predictions）。
+- 本地同名目录已同步；校准原始 bin（`calib/`、`calib_npy/`）未带回，可由 s2_ft/calib_x.npy 重生成。
+- 真人概率：`real_quota/probs_ftb_{,int8_}tta3.json`、`real_pilot/probs_ftb_{,int8_}tta1.json`。
+
+**限制与后续**：
+
+- int8 后真人开关正确率从 90% 回落到 75%，与 mixed_new 持平，且出现 1 条误执行；fp32 的真人优势在量化后被部分抵消。
+- 若板端验收认为 int8 掉点偏大，可优先：调整激活分位点 / 逐层 `--pct-map`、把真人样本纳入校准集、或回放 fp32 模型上板评估。
+- 缺类（调暗/切模式）真人信号仍不足，待补录；上板前须在新数据集上重做校准与板端语音验收。
+
+---
+
 ## 历史记录（回填索引，非本日志执行）
 
 - 2026-12-22 早些时候：服务器旧消融 s3/s4/s5 与陈旧标签目录清理、fp32 继承包与 int8 部署包落地产物，
