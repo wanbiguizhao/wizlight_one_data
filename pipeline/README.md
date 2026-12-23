@@ -23,6 +23,9 @@ pipeline/
 ├── s4_verify_pc.py        # 技能4：ncnn/torch/surrogate 推理验证
 ├── s5_quant_deploy.py     # 技能5：量化编排 + ESP32 代码/预算报告
 ├── s6_infer.py            # 技能6：加载训练模型，输出格式化识别结果
+├── s7_mic_infer.py        # 技能7：麦克风实时切句 + 推理
+├── s8_eval_report.py      # 技能8：真实域统一评估口径（误执行/分组/阈值扫描/margin）
+├── s9_record_quota.py     # 技能9：真实正向语料采集配额（按会话切分）
 ├── verify_all.py          # 无 torch/ncnn 也能跑的全链路冒烟验证
 ├── esp32/                 # 静态 C 接口 + IDF 组件模板
 └── build/                 # 所有产物（已 gitignore）
@@ -108,6 +111,8 @@ python pipeline/s6_infer.py path/to/wav_dir --format json --out pipeline/build/i
 | 5 量化部署 | `s5_quant_deploy.py` | `calib/*.bin`、`model_int8.*`、`esp32/`、`REPORT.md` |
 | 6 格式化推理 | `s6_infer.py` | 终端 / JSON / JSONL / CSV 识别结果（`--out` 才落盘） |
 | 7 麦克风实时推理 | `s7_mic_infer.py` | 终端逐句结果；可选 JSONL 日志（`--jsonl`） |
+| 8 真实域评估口径 | `s8_eval_report.py` | `*.json` / `*.md` 报告：误执行率、分组、阈值扫描、误执行明细 |
+| 9 采集配额 | `s9_record_quota.py` | `quota.csv`、`sessions/*.txt`、`summary.json` |
 
 ### 技能7：麦克风实时推理
 
@@ -144,6 +149,51 @@ python pipeline/build/calib_real.py pipeline/build/mic_dump pipeline/build/mic_c
 
 `mic_calib_script.txt` 每行是 `句子<TAB>房间<TAB>操作<TAB>参数`，干扰句写 `-`；
 录音时只念第一列。
+
+### 技能8：真实域统一评估口径
+
+`s6_infer.py --format json` 的产物 + 真值 CSV（或 `mic_dump*` 目录）→ 一次出齐四件事：
+**误执行率**（三头 argmax 错但仍过阈值、真的下发了指令）、分组归因（距离/节奏/说话人）、
+room 阈值扫描、以及每条误执行的房间 top2 与 margin（区分"笃定错"还是"摇摆错"）。
+
+为什么单独做一层：`eval_pilot.py` 只给 joint / e2e / 拒识率，看不出"静默开错房间"，
+也无法定位错在远场还是某个词。
+
+```powershell
+# 多模型并排 + 按条件分组
+python pipeline/s8_eval_report.py `
+    --pred mixed_tta1=pipeline/build/real_quota/probs_mixed_tta1.json `
+    --pred base_tta1=pipeline/build/real_quota/probs_base_tta1.json `
+    --labels pipeline/build/real_quota/real_eval.csv `
+    --group-by distance,rhythm,voice `
+    --out-md pipeline/build/eval_report/real_eval.md
+
+# mic_dump3 这种一条一个 utt.json 的目录（真值在 label 文本里）
+python pipeline/s8_eval_report.py `
+    --pred mixed_tta1=pipeline/build/mic_dump3_probs_mixed_tta1.json `
+    --dump-dir pipeline/build/mic_dump3 --out-json pipeline/build/eval_report/mic_dump3.json
+```
+
+真值三列任一等于 INVALID 即按 OOD 负样本计（执行即算误执行）；`--dump-dir` 下文本
+推断不出标签同样按 OOD 处理。
+
+### 技能9：真实正向语料采集配额
+
+按「**一个会话 = 一个说话人 + 一种距离 + 一种底噪**」切文件，避免扁平清单的两个坑：
+录音者看不出这一遍该站 0.5 m 还是 3 m、该不该开电视；`s1c --resume` 按文本匹配会把
+重复文本当成"已录过"整批跳过。
+
+配额矩阵：训练 S1–S3（近场安静 / 远场安静 / 远场带底噪，句式 0/1）；评测 S1–S3 只补
+「近场安静 + 句式 2」测**措辞泛化**，S4 整人留出测**换人泛化**。同一句式并行套到 5 个
+房间，房间词成为唯一变量；远场安静 vs 远场带底噪 用来把「距离」和「噪声」拆开。
+
+```powershell
+python pipeline/s9_record_quota.py --out-dir pipeline/build/record_quota
+python pipeline/s1c_record_real.py --script pipeline/build/record_quota/sessions/train_S1_near_quiet.txt --manual-stop
+```
+
+每个会话内文本唯一，可直接 `--resume` 续录；**不要再用 `--repeat/--eval-ratio`**，
+split 已在配额里定死，混用会打乱留出。
 
 ## 数据契约
 
