@@ -297,6 +297,28 @@
 
 ---
 
+## 2026-12-23 · 板端命令态改为 B 方案：单条即回待机（写入，固件 `wizlight_one/main/main.c`，wake_ncnn 链路）
+
+**背景 / 目的**：上一条临时调优把 `VC_WAKE_CMD_WINDOW_MS=0` 做成唤醒后常驻免唤醒监听，副作用是绿灯常亮、说完命令不回待机。用户明确要求"唤醒词 → 说命令 → 结束 → 等下一次唤醒词"，选定 **B 方案：单条即回待机**（识别完一条立即退出命令态、熄灯，不留免唤醒宽限；下一条必须重新说唤醒词）。
+
+**执行内容 / 变化**（固件仓库 `D:\projects\esp-projects\wizlight_one`，仅 `main/main.c` 的 `voice_wake_ncnn_loop`）：
+
+- 识别块（`utt_n>0`）内：删掉"识别完刷新命令窗口、允许连续第二条"的逻辑；改为立即 `cmd_mode = false` + `led_off()` + `rec_capture_finish()`，并复位端点。
+- `VC_WAKE_CMD_WINDOW_MS` 恢复为 **5000**，语义降级为**兜底定时器**：只在"唤醒后一直不说命令"时触发超时回待机（熄灯 + 收段），防止误唤醒后绿灯挂死；不再作为命令间免唤醒宽限。常量置 0 会关闭该兜底（不推荐）。
+- 日志措辞同步：唤醒进入 "enter command state"；兜底 "No command within fallback; back to wake word."。
+- 保留上一条 ① 的结果灯 150ms 短闪（红/蓝反馈后由循环内 `led_off()` 覆盖回熄），纯 LED 可见性，不参与识别控灯。
+- 构建：增量编译 **`exit=0`**，`wizlight_one.bin` 0x1f1cd0（app ≈24%，余 76%）。烧录 **COM7**（ESP32-S3，VID_303A/PID_1001，USB-Serial/JTAG）**`exit=0`**，bootloader / 分区表 / srmodels / app 四镜像哈希校验通过，硬复位完成。
+
+**回滚方式**：
+
+- 回到基线"命令后留 5s 免唤醒宽限"（A 方案）：识别块内去掉立即回待机三句，恢复 `#if>0` 的窗口刷新；兜底分支保留即可。
+- 调短无命令兜底：改 `main/main.c` 顶部 `VC_WAKE_CMD_WINDOW_MS` 数值（当前 5000ms）。
+- 注意 `vc_ncnn_recognize` 末尾会回一次绿灯，B 路径靠循环内 `led_off()` 覆盖；若改识别侧函数需同步核对灯态。
+
+**口径 / 边界**：纯状态机 / LED / 收段时序调整，不改识别模型、不改准确率；评测集 `real_eval.csv` 未受影响。固件 `build/` 产物不进 git；固件仓库内 `.vscode/settings.json`、`model.ncnn.bin`、`sdkconfig` 及未跟踪 docs/脚本为既有改动，本次提交只含 `main/main.c`。
+
+---
+
 ## 历史记录（回填索引，非本日志执行）
 
 - 2026-12-22 早些时候：服务器旧消融 s3/s4/s5 与陈旧标签目录清理、fp32 继承包与 int8 部署包落地产物，
