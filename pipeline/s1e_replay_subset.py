@@ -46,6 +46,7 @@ def main(argv=None):
     args = p.parse_args(argv)
 
     rows = common.read_csv(args.synth)
+    synth_dir = os.path.dirname(os.path.abspath(args.synth))
     groups = defaultdict(list)
     for r in rows:
         key = (r["room_id"].strip(), r["action_id"].strip())
@@ -55,7 +56,18 @@ def main(argv=None):
     picked = []
     for key, items in sorted(groups.items()):
         rng.shuffle(items)
-        picked.extend(items[: args.per_cell])
+        for r in items[: args.per_cell]:
+            new = dict(r)
+            # 子集 CSV 与合成原目录不同位，audio_path 先解析成绝对源 wav，
+            # 交由 s1d 按合并目录再换算相对路径，避免按子集目录误找 wav。
+            rel = new["audio_path"]
+            if not os.path.isabs(rel):
+                rel = os.path.join(synth_dir, rel)
+            rel = os.path.abspath(rel)
+            if not os.path.exists(rel):
+                continue
+            new["audio_path"] = rel
+            picked.append(new)
 
     fieldnames = list(rows[0].keys()) if rows else []
     os.makedirs(os.path.dirname(os.path.abspath(args.out)), exist_ok=True)
