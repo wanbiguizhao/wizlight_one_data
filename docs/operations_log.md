@@ -601,6 +601,7 @@ blob：in0 → out0(room)/out1(action)/out2(param)。
 - int8 后真人开关正确率从 90% 回落到 75%，与 mixed_new 持平，且出现 1 条误执行；fp32 的真人优势在量化后被部分抵消。
 - 若板端验收认为 int8 掉点偏大，可优先：调整激活分位点 / 逐层 `--pct-map`、把真人样本纳入校准集、或回放 fp32 模型上板评估。
 - 缺类（调暗/切模式）真人信号仍不足，待补录；上板前须在新数据集上重做校准与板端语音验收。
+- 本套 ncnn 转换 / int8 量化 / s4 对拍流程已沉淀为个人 Skill `ncnn-int8-deploy`（含命令手册 `references/runbook.md` 与坑位清单 `references/pitfalls.md`），后续新模型走同一部署链路时直接复用。
 
 ---
 
