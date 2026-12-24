@@ -15,7 +15,7 @@
 1. 本地 PowerShell：逐目录统计 `wizlight_one_data` 顶层、`pipeline/build` 全部子目录、
    `pipeline/9jmf7ln0`、`torchinductor_dream`、`.screenshots` 及 `CosyVoice` 顶层的磁盘占用；
    核对 `data/template*.csv`、`s1_tts` 构成与 wav 数量、冒烟目录内容；`git status / log`。
-2. SSH 服务器（root@117.50.217.227:23）：`df -h`、`du` 盘点 `/workspace/*`、
+2. SSH 服务器（连接参数见本地留档，不入库）：`df -h`、`du` 盘点 `/workspace/*`、
    仓库顶层、`pipeline/build/*`、`tts_gen/*`、`/tmp/*`、`/root/.cache/*`；
    核对 `s1_tts/labels.csv` 指向、fast 目录与 s1_tts 的 wav 数量对应、
    modelscope/whisper 缓存内容、`/tmp/wiz_backup_*` 内容、`git status / log`。
@@ -602,6 +602,211 @@ blob：in0 → out0(room)/out1(action)/out2(param)。
 - 若板端验收认为 int8 掉点偏大，可优先：调整激活分位点 / 逐层 `--pct-map`、把真人样本纳入校准集、或回放 fp32 模型上板评估。
 - 缺类（调暗/切模式）真人信号仍不足，待补录；上板前须在新数据集上重做校准与板端语音验收。
 - 本套 ncnn 转换 / int8 量化 / s4 对拍流程已沉淀为个人 Skill `ncnn-int8-deploy`（含命令手册 `references/runbook.md` 与坑位清单 `references/pitfalls.md`），后续新模型走同一部署链路时直接复用。
+
+---
+
+## 2026-12-24 · 嵌入可分性诊断 + 单人专用口径对齐 + 第一批补录清单（写入，新增诊断/清单脚本与文档，未改模型与数据）
+
+**诊断结论**（`pipeline/diag_embed_separability.py`、`diag_bn_recalib.py`，产物 `build/embed_diag/`）：
+
+- 板端真人 270 条：头 acc 0.722 / 1-NN 上限 0.707（差 0.015），头层未欠拟合；塌缩集中在客厅~餐厅(分离比 0.24)、餐厅~走廊(0.45)、客厅~走廊(0.41)；主卧~次卧 1.24 未塌缩。
+- BN 真人重算对照：NN +0.011、头 −0.059，BN 统计偏移非瓶颈。
+- 归因：主因为骨干域适配（特征塌缩），非头层、非 BN；详见 `docs/diag_embed_separability_2026-12-24.md`。
+
+**口径变更**：设备确认仅本人 S1 使用，取消陌生说话人采样目标；现有 S2/S3 真人样本保留进训练。历史日志不回改，当前有效方案文档已标注变更日期。
+
+**第一批补录清单**（`pipeline/s11_record_recruit.py`，产物 `build/real_recruit_1/`）：
+
+- 54 句 × 正常/稍慢双语速 = 108 条；train 84 / eval 24（12 句整句留出，同文本两遍不进训练）。
+- 优先级：P0 客厅/餐厅/走廊各 28 条，P1 次卧 16 条，P2 主卧 8 条；文本全部来自现有模板，三元组过 `label_triplet` 校验，与现有 96 条真人文本零交集。
+- 采集走板端麦链路（s7 `--script --no-infer`），录完按文本反查 quota.csv 回写三标签，backend 标 `esp32_human`；eval 句不进训练。
+
+**后续**：录完并入混合数据集（复用现有真人加权口径），再跑 `diag_embed_separability.py` 复查三类对分离比是否拉开。
+
+---
+
+## 2026-12-24 12:20 · 特征与候选模型调研（只读 + 写入备忘）
+
+**执行内容**：检索手工特征 / 波形端到端 / 自监督冻结特征与 KWS 模型架构对比资料；
+回看本项目既有消融 `feature_frontier_ablation.md`、`real_domain_solution.md` 梳理已验证与未试方向。
+
+**变化**：新建 `docs/feature_model_candidates_2026-12-24.md`，分已否决方向、未试前端、
+轻量可回端侧模型、PC 上限参照模型四档，并给出固定真人评测集上的验证顺序。未改训练/数据/配置。
+
+**回滚方式**：删除该备忘文件即可。
+
+---
+
+## 2026-12-24 14:40 · 新录 clips 盘点与训练规划（只读 + 写入备忘/脚本）
+
+**执行内容**：扫描 `wizlight_one/data/clips/2026-12-24`，wav 头/json 对账，对照既有真人 CSV
+出三元组覆盖矩阵；回读 s1f/s1d/s2 链路确认入库口径。
+
+**变化**：新增 `pipeline/audit_clips_20261224.py`（盘点脚本）、`docs/clips_20261224_plan.md`
+（覆盖矩阵 + 缺口 + 训练计划）。未导入音频、未改训练/配置。
+
+**关键结论**：120 条全部可读，16k/16bit/mono，时长 2.21~5.22s，无坏段；标签只能靠文件夹名
+反查，台账 CSV 未登记、json.text 为空，入库前须先补台账并核对话术；空白组合为主卧三模式、
+次卧夜灯/暖光。
+
+**回滚方式**：删除上述脚本与备忘即可。
+
+---
+
+## 2026-12-24 15:05 · 生成 120 条台账草稿（写入，未导入）
+
+**执行内容**：新增 `pipeline/gen_quota_draft_20261224.py`，按 v2 台账 18 列口径，
+从 clips/2026-12-24 文件夹映射三元组、回填草稿话术、seed=42 分层抽 20% eval；
+`_check_quota_draft.py` 对账磁盘 wav。
+
+**变化**：产物 `build/real_new2/quota_draft.csv`（120 行，AC 97 / ABC 23）、
+`quota_draft_summary.json`。未改动原始 `recording_quota_v2.csv`，未跑 s1f 导入，未动训练数据。
+
+**对账结果**：台账与磁盘 120 条一一对应，无缺/多/重复；8 组绑定全部合法；
+room_mask/mode_mask one-hot 正确。
+
+**待人工核对**：① 草稿 text 与实际念诵是否一致（重点「次卧日光」→日灯/日光）；
+② rhythm 默认连读、distance 默认远 2-3m；③ eval 23 条分流可调整；核对前不得导入。
+
+**回滚方式**：删除 `build/real_new2/` 与两个脚本即可。
+
+---
+
+## 2026-12-24 15:20 · 次卧日灯同义词口径确认（写入微调）
+
+**执行内容**：用户确认「日灯/日光灯/日光」同义。次卧 18 条标签保持 day/日灯(id=4) 不变，
+note 由悬置待核句改为「日光/日光灯 与日灯同义，归日灯」；在线底层与本地 csv 已同步，
+生成脚本 `gen_quota_draft_20261224.py` 的 note 一并更新。
+
+**变化**：仅改 18 行 note；text/required_words/标签/分流未动，总 120 行。
+
+**回滚方式**：note 改回旧悬置句即可（无数据改动）。
+
+---
+
+## 2026-12-24 · 真人 train/eval 分流拍板：方案 A（只读核对，台账未改）
+
+**执行内容**：用户在方案 A（23 条冻结留 eval）/ 方案 B（23 条并入微调）之间选定 **方案 A**。
+只读核对在线表（token/sheet 见本地留档，不入库）与本地 `quota_draft.csv`：
+两边均为 97 条 `AC`（进训练）/ 23 条 `ABC`（冻结真人留出集），编号一一对应，conditions 无差异。
+
+**口径确认**：方案 A/B 都不动既往分流——既往 train 真人（real_new 142 / real_quota 40 / real_pilot 28）照常进训练；
+既往 `real_eval` 20+7 条与 `mic_dump*` 板端麦仍冻结，只做无偏评测，不进训练/校准。
+已核 `s1d_merge_labels.py`：`--real` 只收 train 表，`real_eval.csv` 默认不并入。
+
+**变化**：无文件改动（方案 A 即台账现状）；临时对账脚本/JSON 已清理。
+
+**回滚方式**：无需回滚。
+
+---
+
+## 2026-12-24 · 新录 120 条板端麦正式导入 real_new2（写入，s1f）
+
+**执行内容**：用户跳过话术逐条核对。`s1f_import_wizlight_clips.py` 先 dry-run 体检（0 跳过 / 0 游离），再正式导入：
+- 台账 `pipeline/build/real_new2/quota_draft.csv`，源 `../wizlight_one/data/clips/2026-12-24`（8 子目录）；
+- `--actions brighten,darken,switch_mode`，`--backend esp32_human`。
+
+**产物**：`pipeline/build/real_new2/`
+- `wav/` 120 条 16k/16bit/mono；`labels.csv` 97（AC 训练）；`real_eval.csv` 23（ABC 冻结，不进训练/校准）；
+- 8 个合法三元组：主卧调亮16 / 主卧调暗16 / 客厅调暗15 / 次卧日灯18 / 走廊夜灯6 / 走廊暖光22 / 餐厅夜灯10 / 餐厅调亮17；
+- train 分布：0_2_1 13、0_2_2 13、1_2_2 12、2_2_1 14、2_3_3 8、3_3_3 5、3_3_5 18、4_3_4 14；wav 路径抽查无缺失。
+
+**合并口径核对**：本地 s1d dry-run = 合成 8930 + 真人 307（esp32_human 279 + mic_pc 28）= 9237，跳过 0；45 句真人/合成文本撞车，s2 按文本同组划分，不构成泄漏。
+**注意**：本地 `s1_tts` 为 8930 条裁剪副本；完整合成 16306 在服务器（`s1_tts/labels.csv` 16307 行）。正式合并/建集/训练在服务器侧做，real_new2 需先上传。
+
+**回滚方式**：删除 `real_new2/wav/`、`labels.csv`、`real_eval.csv`、`import_report.json` 即可；台账草稿 `quota_draft.csv` 保留。
+
+---
+
+## 2026-12-24 · 服务器侧 s1d 合并 + s2 建集 + s3 继承微调（写入产物，训练中）
+
+**执行内容**：本地导入的 `real_new2`（97 train + 23 eval）打包上传服务器；服务器侧重建混合集并建特征集。
+
+- **s1d** `build/mixed_new2/labels.csv`：合成 16306 + 真人 307（esp32_human 279 = real_new142+real_quota40+real_new2 97；mic_pc 28 = real_pilot），0 跳过、0 缺 wav，35 合法三元组；既往 `real_eval` 20+7 与 `real_new2/real_eval` 23 均未并入。
+- **s2** `build/s2_mixed_new2/`：继承 `s2_mixed_new/split_texts.csv` 文本划分（旧文本改判 0，新文本 0 句）；train 48892 / val 1880 / test 1928，calib 300，负样本 2265，aug=2；自检全过（形状 [N,1,576,40]、标签范围、finite、参数量 39570）。
+- **s3** `build/s3_mixed_new2/`：继承起点 `s3_mixed_new/best_model.pth`（既往真实域最强：quota eval TTA3 0.900）；分层微调 骨干 lr 3e-4 / 头 5e-4，真人 esp32_human ×10 加权，epochs 30，precise-bn、eval-drop-truncated、seed 42；日志 `s3_mixed_new2.log`。
+
+**口径**：合成 val/test 指标仅参考；真实域对照须落在冻结 eval（quota 20 + pilot 7 + new2 23）与 mic_dump 系列。
+
+**回滚方式**：删除 `mixed_new2/`、`s2_mixed_new2/`、`s3_mixed_new2/` 三个产物目录即可；服务器既有 s3/s4/s5 包未改动。
+
+---
+
+## 2026-12-24 晚 · s3_mixed_new2 冻结真人域无偏评测对照（写入 probs/报告，未改模型与数据）
+
+**执行内容**：训练已跑完（best epoch 19，val joint_valid 0.9011，test joint_valid 0.8936；配置见 `s3_mixed_new2/model_meta.json`：init_from `s3_mixed_new/best_model.pth`，head_lr 5e-4 / backbone_lr 3e-4，seed 42，39570 参数）。用 `s6_infer.py` 对五组冻结真人/板端麦出推理（TTA1/TTA3），`s8_eval_report.py` 出并排对照报告；基线 `old_new` 即起点模型 `s3_mixed_new`。
+
+**对照结果**（joint = 三头 argmax 联合命中率；correct/mis/rej 为过 0.55 阈值后正确执行/误执行/拒识；阈值 room/action/param 均 0.55）：
+
+| 冻结集（样本/通道） | 模型 · TTA | joint | room | action | param | correct | mis | rej |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| quota 20 · esp32 既往冻结 | old_new · tta1 | 0.800 | 0.800 | 1.000 | 1.000 | 13 | 1 | 6 |
+| quota 20 | old_new · tta3 | 0.900 | 0.900 | 1.000 | 1.000 | 15 | 0 | 5 |
+| quota 20 | **new2 · tta1** | 0.900 | 0.900 | 1.000 | 1.000 | 14 | 1 | 5 |
+| quota 20 | **new2 · tta3** | **0.950** | 0.950 | 1.000 | 1.000 | 15 | 0 | 5 |
+| new2 23 · 同批远场/连读 S1（冻结未进训练） | old_new · tta1 | 0.348 | 0.870 | 0.348 | 0.391 | 7 | 4 | 12 |
+| new2 23 | old_new · tta3 | 0.391 | 0.957 | 0.391 | 0.435 | 6 | 5 | 12 |
+| new2 23 | **new2 · tta1** | 0.652 | 0.826 | 0.739 | 0.696 | 14 | 1 | 8 |
+| new2 23 | **new2 · tta3** | **0.696** | 0.957 | 0.739 | 0.739 | 15 | 0 | 8 |
+| pilot 7 · mic_pc（样本少，仅参考） | old_new · tta1 | 0.286 | 1.000 | 0.429 | 0.429 | 2 | 0 | 5 |
+| pilot 7 | old_new · tta3 | 0.286 | 1.000 | 0.429 | 0.286 | 1 | 2 | 4 |
+| pilot 7 | **new2 · tta1** | 0.429 | 1.000 | 0.429 | 0.429 | 2 | 1 | 4 |
+| pilot 7 | **new2 · tta3** | 0.429 | 1.000 | 0.429 | 0.571 | 3 | 0 | 4 |
+| mic_dump3 54 · 既往板端麦裸录（含 OOD） | mixed · tta1（旧 s3_mixed 基线） | 0.685 | 0.759 | 0.907 | 0.889 | 32 | 9 | 19 |
+| mic_dump3 54 | mixed · tta3 | 0.722 | 0.815 | 0.889 | 0.907 | 35 | 7 | 18 |
+| mic_dump3 54 | **new2 · tta1** | 0.852 | 0.852 | 1.000 | 1.000 | 37 | 6 | 17 |
+| mic_dump3 54 | **new2 · tta3** | **0.852** | 0.870 | 0.982 | 1.000 | 45 | 6 | 9 |
+| mic_dump2_new 18 · 板端麦（无既往基线） | new2 · tta1 | 0.889 | 0.944 | 0.944 | 0.944 | 14 | 1 | 5 |
+| mic_dump2_new 18 | new2 · tta3 | 0.889 | 0.944 | 0.944 | 0.944 | 14 | 4 | 2 |
+
+**结论与误执行解剖**：
+
+- 既往独立冻结 quota 20：new2 tta3 joint 0.900→0.950，误执行保持 0，无掉点。
+- 同批远场/连读 new2 23：动作头 0.391→0.739、参数头 0.435→0.739，误执行 5→0；旧基线主要把"切模式/调亮"误判成"开灯/关灯"，本次补录 + 微调把动作/参数头拉起。
+- mic_dump3：joint 0.722→0.852（tta3），动作 0.889→0.982、参数→1.000，拒识 18→9；残留 6 条误执行里 5 条为"餐厅↔客厅"近音房间混淆（动作/参数正确），1–2 条为 OOD 兜底不足。
+- 残留错型：① 餐厅/客厅房间混淆；② 少量 OOD 被高置信误执行；③ dump2_new tta3 误执行 1→4（18 条小样本，TTA 几何平均把边界样本推过阈值，需上线前复核）。未见高置信笃定硬错。
+
+**口径注意**：new2 23 与训练 97 同批录制、同说话人同环境，属"同域留出"，比 quota/pilot 更贴近部署，但不是完全独立说话人/环境；pilot 仅 7 条、dump2_new 18 条，数字波动大，仅作参考。合成 val/test 分数不预测真实域。
+
+**产物**（服务器 `pipeline/build/`）：`real_quota/probs_new2_tta1/3.json`、`real_new2/probs_new2_tta1/3.json`（及 `probs_old_new_tta1/3.json` 基线补跑）、`real_pilot/probs_new2_tta1/3.json`（及 `probs_old_new_tta3.json`）、`mic_dump3_probs_new2_tta1/3.json`、`mic_dump2_new_probs_new2_tta1/3.json`；报告 `eval_report/real_quota_new2.*`、`real_new2_eval.*`、`real_pilot_new2.*`、`mic_dump3_new2.*`、`mic_dump2_new_new2.*`。
+
+**回滚方式**：删除上述新增 probs 与 `eval_report/*_new2.*` 即可；`s3_mixed_new2/` 模型与训练数据未在本轮改动。
+
+---
+
+## 2026-12-24 晚 · s5 量化部署产物 + s4 ncnn/int8 对拍校验（写入部署包与验证产物）
+
+**执行内容**：对 `s3_mixed_new2` 在服务器跑 s5 量化链路，再用 s4 对 fp32 ncnn 与 int8 两套做 test 集对拍，并补跑真人冻结集 int8 推理对照。工具链在 `/workspace/tool/`（pnnx `pnnx-20261020-linux/pnnx`；ncnn2int8/ncnn2table `ncnn/build-linux/tools/quantize/`）。
+
+- **s5** `build/s5_mixed_new2/`：pnnx ✓、gen_table ✓（19 blob，激活分位 p99.99，权重 scale 从 .bin 重算，0 层缺 scale）、ncnn2int8 ✓（int8 bin 缩到 ncnn bin 的 27%）。产物 `model.pt/model.ncnn.param/model.ncnn.bin/model_int8.param/model_int8.bin/model.table`，blob `in0/out0/out1/out2`；预算三项全 OK（Flash 51.8KB / PSRAM arena 442KB / SRAM 静态 108.5KB），峰值激活 stem 540KB，MAC 满窗 5.71M / 典型 237 帧 2.33M。
+- **s4 对拍**（split=test，剔满窗 38 条，剩 1890 条，变长按 32 帧桶）：
+
+| 后端 | joint | room | action | param | vs Torch joint | 概率差 max |
+| --- | --- | --- | --- | --- | --- | --- |
+| fp32 ncnn | 0.906 | 0.963 | 0.955 | 0.948 | 0.906（drop 0.0%） | 0.000360 |
+| int8 ncnn | 0.737 | 0.870 | 0.895 | 0.851 | 0.906（**drop 17.0%**） | 0.918835 |
+
+- **真人冻结集 int8 对照**（TTA1，阈值 0.55）：
+
+| 冻结集 | Torch joint | int8 joint | joint 差 | room | action | param | mis（torch→int8） |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| quota 20 | 0.900 | 0.850 | -5.0% | 0.900→0.850 | 1.000→1.000 | 1.000→1.000 | 1→3 |
+| new2 23（远场/连读） | 0.652 | **0.304** | **-34.8%** | 0.826→0.435 | 0.739→0.565 | 0.696→0.609 | 1→6 |
+
+**结论**：
+
+- fp32 ncnn 转换与 Torch 几乎逐样本一致（概率差 3.6e-4），**fp32 ncnn 可直接上板验证**。
+- **int8 当前不达标**：合成 test 掉 17%，真人远场集 joint 腰斩（-35%），房间头受损最重（0.826→0.435）。参照既往 `ft_b_int8` 在 quota 20 joint 0.95（fp32 0.90，未掉），本次 int8 量化属异常，不是模型本身问题（fp32 真人域良好）。
+- 待排查方向（未执行）：校准表激活分位/权重 scale、`mul_0` 等层激活截断（absmax 143 / p 分位 53.6）、逐层混合精度或 fp16 旁路；小模型对 int8 敏感。
+
+**踩坑记录**：
+
+- 服务器 ssh 通道下 `nohup ... &` 后台脚本不存活（会话结束即被杀），批量推理/训练改前台串行；here-string 经 Windows stdin 写入远端 `.sh` 会带 CRLF，bash 读到 `test\r` / `--exclude-truncated\r` 报 unrecognized/invalid choice，须 `sed -i 's/\r$//'` 去回车再执行。
+- s5 显式 `--pnnx/--ncnn2int8` 路径分支本轮未生效（find_tool 未命中），把工具目录加入 `PATH` 走 `shutil.which` 后正常；根因未追。
+
+**产物**（服务器 `pipeline/build/`）：`s5_mixed_new2/`（部署包）、`s4_new2_ncnn_fp32/`、`s4_new2_int8/`；真人 int8 probs `real_quota/probs_new2_int8_tta1.json`、`real_new2/probs_new2_int8_tta1.json`；报告 `eval_report/quota_new2_int8.*`、`new2_int8.*`。红线：现行部署包 `s5_mixed` 未改动。
+
+**回滚方式**：删除 `s5_mixed_new2/`、`s4_new2_ncnn_fp32/`、`s4_new2_int8/` 及上述 int8 probs/报告即可；`s3_mixed_new2/` 与既有 s5_mixed 未改动。
 
 ---
 
